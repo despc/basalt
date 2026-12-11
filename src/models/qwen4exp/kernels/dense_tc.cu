@@ -376,7 +376,8 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
             const uintptr_t src = (uintptr_t) (w + (size_t) row * row_bytes + (size_t) c * CB);
             const uintptr_t a0 = src & ~(uintptr_t) 15;
             if (k * 16 < (int) (src - a0) + CB)
-                basalt::volta::cp_async_cg16((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k), a0 + 16 * k);
+                basalt::volta::cp_async_cg16((unsigned) __cvta_generic_to_shared(dst + r * RS + 16 * k),
+                                            reinterpret_cast<const void*>(a0 + 16 * k));
         }
     };
     auto commit = [] { basalt::volta::cp_async_commit(); };

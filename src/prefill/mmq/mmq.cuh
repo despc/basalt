@@ -201,8 +201,9 @@ static constexpr __device__ int ggml_cuda_mmq_get_rows_per_warp(ggml_type type, 
 #ifndef BASALT_MMQ_DP4A
 #define BASALT_MMQ_DP4A 1
 #endif
-#if BASALT_MMQ_DP4A && defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700
-#error "BASALT_MMQ_DP4A: the dp4a MMQ path is for sm_70 only"
+// Both architectures in a mixed build use the same dp4a layout, including its host launch sizing.
+#if BASALT_MMQ_DP4A && defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && !defined(BASALT_MIXED_CUDA)
+#error "BASALT_MMQ_DP4A requires sm_70 or a mixed CUDA build"
 #endif
 #include "mmq_dp4a_sizes.cuh"
 

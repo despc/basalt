@@ -152,6 +152,36 @@ model's experts or caches.
 - A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card (or for Hy4-flash on
   two symmetric 16 GB cards), and a peer where one card is much larger or faster.
 
+## Volta and Blackwell on a Linux host
+
+When the two GPU families use separate drivers, build with CUDA 12.8 or 12.9:
+
+```sh
+cmake -S . -B build-mixed -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+  '-DCMAKE_CUDA_ARCHITECTURES=70;120' -DBASALT_MIXED_CUDA=ON -DBASALT_MODELS=qwen4exp
+cmake --build build-mixed --target basalt --parallel 8
+```
+
+For a UD-Q4_K_XL deployment, add `-DBASALT_MMQ_Q4_K_XL=ON` to configure.
+This builds the MMQ prompt kernels used by that pack and leaves other
+quantizations to the model's existing prompt fallback.
+
+The dispatcher uses the system CUDA 12 runtime and cuBLAS for Blackwell. It also
+uses the isolated Volta runtime, driver and cuBLAS libraries in
+`/opt/nvidia-v100/lib`. Set `CUDA_VISIBLE_DEVICES` to the desired order within
+each driver's device list. The dispatcher enumerates Volta cards first.
+
+```sh
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,0 \
+LD_PRELOAD="$PWD/build-mixed/libbasalt-dual-cuda.so:/opt/nvidia-v100/lib/v100_redirect.so" \
+  bin/basalt serve MODEL.basalt --gpu all --gpu-mode split --kv int8
+```
+
+Use a Flash-Next K-quant pack. Split mode passes activations through pinned host
+memory. The two stacks address their memory independently, so the engine uses
+fixed KV allocation.
+
 ## Two 16 GB cards
 
 `gpu "0,1"` with `gpu-mode "peer"` on two cards of 16 GB (two RTX 5080s, say) has each card hold experts in what its VRAM has left. The

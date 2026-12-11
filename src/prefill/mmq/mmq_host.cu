@@ -4,8 +4,6 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 
-#include <cuda.h>
-
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -41,21 +39,8 @@ int ggml_cuda_get_device() {
 }
 
 void ggml_cuda_func_load(const void * symbol) {
-    using Load = CUresult (CUDAAPI *)(CUfunction);
-    static const Load load = [] {
-        void * p = nullptr;
-        cudaDriverEntryPointQueryResult q{};
-        if (cudaGetDriverEntryPointByVersion("cuFuncLoad", &p, 12040, cudaEnableDefault, &q) != cudaSuccess ||
-            q != cudaDriverEntryPointSuccess) {
-            (void) cudaGetLastError();
-            p = nullptr;
-        }
-        return (Load) p;
-    }();
-    cudaFunction_t f = nullptr;
-    CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
-    if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
-        GGML_ABORT("cannot load a kernel (cuFuncLoad)");
+    cudaFuncAttributes attributes{};
+    CUDA_CHECK(cudaFuncGetAttributes(&attributes, symbol));
 }
 
 const ggml_cuda_device_info & ggml_cuda_info() {

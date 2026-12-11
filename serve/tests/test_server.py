@@ -1200,6 +1200,12 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(plain.get("CUDA_VISIBLE_DEVICES"), os.environ.get("CUDA_VISIBLE_DEVICES"))
         self.assertEqual(plain.get("CUDA_DEVICE_ORDER"), os.environ.get("CUDA_DEVICE_ORDER"))
 
+    def test_dual_cuda_keeps_per_driver_mask(self):
+        from serve.engine.vision import child_env
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "1,0"}):
+            env = child_env({"gpu": "0,1,2,3", "preserve_cuda_visibility": True})
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "1,0")
+
     def test_vision_sidecar_args(self):
         from serve.engine.vision import Vision
         for gpu, want in ((True, ["--gpu"]), (False, [])):

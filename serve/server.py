@@ -307,6 +307,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             if plan.get("warning"):
                 lines.append(f"[server] warning: {plan['warning']}")
             cfg["gpu"] = plan["devices"]
+            cfg["preserve_cuda_visibility"] = plan.get("preserve_cuda_visibility", False)
             cfg["spec"] = plan.get("spec")
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
             if "pool_plans" not in cfg:
