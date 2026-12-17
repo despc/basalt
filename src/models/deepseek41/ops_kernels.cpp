@@ -40,6 +40,7 @@ struct DecodeLayerProf {
     uint64_t n_gpu0 = 0, n_peer = 0, n_ram_cpu = 0, n_bus = 0, n_ssd = 0;
     uint64_t us_arm = 0, us_await_ids = 0, us_lookup = 0, us_gpu_launch = 0;
     uint64_t us_cpu_join = 0, us_ssd_read = 0, us_ssd_cpu = 0, us_promote = 0, us_peer_wait = 0, us_peer_wall = 0;
+    uint64_t us_peer_card[4] = {};
     uint64_t us_total = 0;
     uint64_t peer_dom = 0, cpu_dom = 0, ssd_dom = 0;
 };
@@ -70,16 +71,18 @@ struct DecodeProfAgg {
                 s.us_ssd_read += L[i].us_ssd_read; s.us_ssd_cpu += L[i].us_ssd_cpu;
                 s.us_promote += L[i].us_promote; s.us_peer_wait += L[i].us_peer_wait;
                 s.us_peer_wall += L[i].us_peer_wall; s.us_total += L[i].us_total;
+                for (int c = 0; c < 4; ++c) s.us_peer_card[c] += L[i].us_peer_card[c];
                 s.peer_dom += L[i].peer_dom; s.cpu_dom += L[i].cpu_dom; s.ssd_dom += L[i].ssd_dom;
             }
             if (s.calls == 0) return;
-            std::fprintf(stderr, "%-4s %5llu %4llu %5llu %5llu %5llu %4llu %4llu | %6.1f %6.1f %6.1f %6.1f %6.1f %7.1f %7.1f %7.1f %8.1f %10.1f %6.1f | %llu/%llu/%llu\n",
+            std::fprintf(stderr, "%-4s %5llu %4llu %5llu %5llu %5llu %4llu %4llu | %6.1f %6.1f %6.1f %6.1f %6.1f %7.1f %7.1f %7.1f %8.1f (%5.1f/%5.1f/%5.1f) %10.1f %6.1f | %llu/%llu/%llu\n",
                 name, (unsigned long long)s.calls, (unsigned long long)(s.tokens / std::max<uint64_t>(1, s.calls)),
                 (unsigned long long)s.n_gpu0, (unsigned long long)s.n_peer, (unsigned long long)s.n_ram_cpu,
                 (unsigned long long)s.n_bus, (unsigned long long)s.n_ssd,
                 s.us_arm/1e3, s.us_await_ids/1e3, s.us_lookup/1e3, s.us_gpu_launch/1e3,
                 s.us_cpu_join/1e3, s.us_ssd_read/1e3, s.us_ssd_cpu/1e3, s.us_promote/1e3,
-                s.us_peer_wait/1e3, s.us_peer_wall/1e3, s.us_total/1e3,
+                s.us_peer_wait/1e3, s.us_peer_card[0]/1e3, s.us_peer_card[1]/1e3, s.us_peer_card[2]/1e3,
+                s.us_peer_wall/1e3, s.us_total/1e3,
                 (unsigned long long)s.peer_dom, (unsigned long long)s.cpu_dom, (unsigned long long)s.ssd_dom);
         };
         for (int i = 0; i < 40; ++i) {
@@ -154,6 +157,15 @@ struct WindowPlan {
     int32_t dst[kLookupK];
     int32_t tok[kLookupK];
 };
+struct SmallWindowPlan {
+    unsigned long long ptr[32];
+    int32_t start[34];
+    int32_t ng[4];
+    int32_t dst[64];
+    int32_t tok[64];
+};
+static_assert(sizeof(SmallWindowPlan) <= 4 * kPutWords, "SmallWindowPlan fits one 256-word put_words launch");
+static_assert(sizeof(SmallWindowPlan) <= sizeof(WindowPlan), "SmallWindowPlan fits in ex_plan_");
 static_assert(sizeof(ExpertPlan) <= 4 * kPutWords, "a token's plan fits one put_words launch");
 
 // Layer roles: the kv source whose compressed rows a layer reads (derived from ctxp::kSplitCuts so split cuts and
@@ -1084,38 +1096,61 @@ public:
         Clk::time_point t_lkp = prof ? Clk::now() : Clk::time_point{};
 
         // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
-        const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries) {
+        const auto run_gpu_share = [&](bool fetched, void* dev_plan) {
             int ng = 0, ne = 0;
             for (int i = 0; i < nu; ++i) {
                 if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
-                pl.ptr[ng] = (unsigned long long) lk.dev[i];
-                pl.start[ng] = ne;
-                for (int j = start[i]; j < start[i + 1]; ++j) {
-                    pl.dst[ne] = row[j];
-                    pl.tok[ne] = tok[j];
-                    ++ne;
-                }
                 ++ng;
+                ne += start[i + 1] - start[i];
             }
-            pl.start[ng] = ne;
-            pl.ng[0] = ng;
-            entries = ne;
+            if (!ng) return 0;
+            if (ng <= 32 && ne <= 64) {
+                SmallWindowPlan spl;
+                int g = 0, e = 0;
+                for (int i = 0; i < nu; ++i) {
+                    if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                    spl.ptr[g] = (unsigned long long) lk.dev[i];
+                    spl.start[g] = e;
+                    for (int j = start[i]; j < start[i + 1]; ++j) {
+                        spl.dst[e] = row[j];
+                        spl.tok[e] = tok[j];
+                        ++e;
+                    }
+                    ++g;
+                }
+                spl.start[g] = e;
+                spl.ng[0] = g;
+                put_words(&spl, dev_plan, (int) (sizeof(SmallWindowPlan) / 4), stream);
+                SmallWindowPlan* dp = (SmallWindowPlan*) dev_plan;
+                kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
+                                                       dp->tok, ng, ne, ex_xq_, ex_scr_, ex_rows_, stream);
+            } else {
+                WindowPlan pl;
+                int g = 0, e = 0;
+                for (int i = 0; i < nu; ++i) {
+                    if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                    pl.ptr[g] = (unsigned long long) lk.dev[i];
+                    pl.start[g] = e;
+                    for (int j = start[i]; j < start[i + 1]; ++j) {
+                        pl.dst[e] = row[j];
+                        pl.tok[e] = tok[j];
+                        ++e;
+                    }
+                    ++g;
+                }
+                pl.start[g] = e;
+                pl.ng[0] = g;
+                put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), stream);
+                WindowPlan* dp = (WindowPlan*) dev_plan;
+                kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
+                                                       dp->tok, ng, ne, ex_xq_, ex_scr_, ex_rows_, stream);
+            }
             return ng;
         };
-        const auto gpu_share = [&](const WindowPlan& pl, void* dev_plan, int ng, int ne) {
-            put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), stream);
-            WindowPlan* dp = (WindowPlan*) dev_plan;
-            kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ng, ne,
-                                                   ex_xq_, ex_scr_, ex_rows_, stream);
-        };
-        WindowPlan plan;
-        int entries = 0;
-        const int nhits = make_plan(plan, false, entries);
-        if (nhits) gpu_share(plan, ex_plan_, nhits, entries);
+        (void) run_gpu_share(false, ex_plan_);
         if (n_fetched) {
-            const int ng = make_plan(plan, true, entries);
             tier_->await_fetch(st);
-            gpu_share(plan, ex_plan2_, ng, entries);
+            (void) run_gpu_share(true, ex_plan2_);
             tier_->release_fetch(st);
         }
         // the second card(s)' fetched experts run once their copies land, long after these launches
@@ -1123,16 +1158,23 @@ public:
             if (!active_peers[pi]->run_fetched(err)) return false;
         // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
         // launch and the next layer's are off the path from the last rows to the sum
-        WindowRowPtrs rp{};
-        for (int r = 0; r < T * K; ++r)
-            rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
         if (cpu || reading || on_peer) {
             jw.word = h_join_;
             jw.value = ++sc_->join_seq;
             jw.armed = true;
             kernels::wait_word(d_join_, jw.value, stream);
         }
-        weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+        if (T * K <= kSmallWindowRowPtrs) {
+            SmallWindowRowPtrs srp;
+            for (int r = 0; r < T * K; ++r)
+                srp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+            weighted_sum_window_small(srp, w, T, K, n, out, stream, shared_out);
+        } else {
+            WindowRowPtrs rp{};
+            for (int r = 0; r < T * K; ++r)
+                rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+            weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+        }
         Clk::time_point t_glaunch = prof ? Clk::now() : Clk::time_point{};
         // the CPU's share ran while the GPU works; its rows land in their rows
         if (cpu) join.now();
@@ -1146,10 +1188,15 @@ public:
             join.now();
             t_ssdc = prof ? Clk::now() : Clk::time_point{};
         }
-        if (cpu || reading || n_fetched) tier_->promote(tl, lk);
+        if (cpu || reading || n_fetched || on_peer) tier_->promote(tl, lk);
         Clk::time_point t_prom = prof ? Clk::now() : Clk::time_point{};
-        for (int pi = 0; pi < n_peers; ++pi)
+        uint64_t u_pcard[4] = {};
+        for (int pi = 0; pi < n_peers; ++pi) {
+            Clk::time_point tp0 = prof ? Clk::now() : Clk::time_point{};
             if (!active_peers[pi]->finish(nullptr, err)) return false;
+            if (prof && active_cards[pi] >= 0 && active_cards[pi] < 4)
+                u_pcard[active_cards[pi]] = now_us(tp0, Clk::now());
+        }
         Clk::time_point t_peer_end = prof ? Clk::now() : Clk::time_point{};
         jw.raise();
         tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
@@ -1175,6 +1222,7 @@ public:
             p.us_ssd_cpu += u_ssdc;
             p.us_promote += u_prom;
             p.us_peer_wait += u_pw;
+            for (int c = 0; c < 4; ++c) p.us_peer_card[c] += u_pcard[c];
             p.us_peer_wall += now_us(t_peer_start, t_peer_end);
             p.us_total += now_us(t0, t_peer_end);
             if (u_pw > 20) p.peer_dom++;
@@ -1355,7 +1403,7 @@ public:
             join.tier = tier_.get();
             join.now();
         }
-        if (cpu || reading || n_fetched) tier_->promote(tl, lk);
+        if (cpu || reading || n_fetched || on_peer) tier_->promote(tl, lk);
         for (int pi = 0; pi < n_peers; ++pi)
             if (!active_peers[pi]->finish(nullptr, err)) return false;
         jw.raise();

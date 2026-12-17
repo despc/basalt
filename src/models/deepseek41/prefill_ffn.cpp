@@ -18,6 +18,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -44,7 +45,8 @@ namespace {
 struct PrefillFfnProf {
     bool enabled = false;
     uint64_t calls[64]{}, main_exps[64]{}, peer_exps[64]{}, main_rows[64]{}, peer_rows[64]{};
-    uint64_t us_main[64]{}, us_peer_join[64]{}, us_wait_copy[64]{};
+    uint64_t us_plan[64]{}, us_main[64]{}, us_steal_d2h[64]{}, us_file_io[64]{}, us_wait_copy[64]{}, us_peer_join[64]{};
+    uint64_t us_pcard[64][4]{};
     PrefillFfnProf() {
         const char* e = std::getenv("BASALT_DS_PROFILE");
         enabled = (e != nullptr && e[0] == '1');
@@ -55,18 +57,20 @@ struct PrefillFfnProf {
         for (int i = 0; i < 64; ++i) tot += calls[i];
         if (!tot) return;
         std::fprintf(stderr, "\n=== BASALT_DS_PROFILE PREFILL FFN ===\n");
-        std::fprintf(stderr, "Lyr   Calls  mExp  pExp    mRows    pRows | main_ms copyW_ms peerJoin_ms\n");
+        std::fprintf(stderr, "Lyr   Calls  mExp  pExp    mRows    pRows | plan_ms main_ms d2h_ms file_ms peerJoin_ms (c0/c1/c2)\n");
         auto pr = [&](const char* nm, int a, int b) {
-            uint64_t c=0, me=0, pe=0, mr=0, prw=0, um=0, uw=0, up=0;
+            uint64_t c=0, me=0, pe=0, mr=0, prw=0, upl=0, um=0, ud=0, uf=0, up=0, pc[4]={};
             for (int i = a; i < b && i < 64; ++i) {
                 c += calls[i]; me += main_exps[i]; pe += peer_exps[i];
                 mr += main_rows[i]; prw += peer_rows[i];
-                um += us_main[i]; uw += us_wait_copy[i]; up += us_peer_join[i];
+                upl += us_plan[i]; um += us_main[i]; ud += us_steal_d2h[i]; uf += us_file_io[i]; up += us_peer_join[i];
+                for (int k = 0; k < 4; ++k) pc[k] += us_pcard[i][k];
             }
             if (!c) return;
-            std::fprintf(stderr, "%-5s %5llu %5llu %5llu %8llu %8llu | %7.1f %8.1f %11.1f\n",
+            std::fprintf(stderr, "%-5s %5llu %5llu %5llu %8llu %8llu | %7.1f %7.1f %6.1f %7.1f %11.1f (%5.1f/%5.1f/%5.1f)\n",
                 nm, (unsigned long long)c, (unsigned long long)(me/c), (unsigned long long)(pe/c),
-                (unsigned long long)(mr/c), (unsigned long long)(prw/c), um/1e3, uw/1e3, up/1e3);
+                (unsigned long long)(mr/c), (unsigned long long)(prw/c),
+                upl/1e3, um/1e3, ud/1e3, uf/1e3, up/1e3, pc[0]/1e3, pc[1]/1e3, pc[2]/1e3);
         };
         for (int i = 0; i < 40; ++i) {
             if (!calls[i]) continue;
@@ -139,8 +143,10 @@ public:
             if (h_done_[i]) cudaEventDestroy(h_done_[i]);
         if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
         if (ids_ev_out_) cudaEventDestroy(ids_ev_out_);
+        if (steal_done_) cudaEventDestroy(steal_done_);
         if (ids_st_) cudaStreamDestroy(ids_st_);
         if (copy_) cudaStreamDestroy(copy_);
+        if (unbuf_fd_ >= 0) platform::close_fd(unbuf_fd_);
         for (void* p : dev_) cudaFree(p);
         for (void* p : pinned_) cudaFreeHost(p);
     }
@@ -190,11 +196,17 @@ public:
         ok = ok && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
              cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
-             cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess;
+             cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess &&
+             cudaEventCreateWithFlags(&steal_done_, cudaEventDisableTiming) == cudaSuccess;
         if (!ok) {
             err = "out of memory for the prefill expert buffers";
             return false;
         }
+        if (host.ring && host.ring_pieces >= 48) {
+            steal_cap_ = std::min(64, host.ring_pieces / 3);
+            steal_buf_ = host.ring + (size_t) (host.ring_pieces - steal_cap_) * slot_;
+        }
+        unbuf_fd_ = platform::open_unbuffered(m_.experts_fd());
         mmq::iota(ident_, (int64_t) E, nullptr);
         cudaDeviceSynchronize();
         // every tile the products may pick, on each card that runs them: a tile's first launch in a long chunk would wait
@@ -257,6 +269,8 @@ public:
                         if (!issue_next(ignored)) break;
                     }
                 }
+            } else if (tier_ && T >= 2048 && run_layers_ > 0) {
+                start_file_ahead();
             }
         }
     }
@@ -283,6 +297,7 @@ public:
             stop_prefetch();
             ahead_ = false;
             if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+            else if (tier_ && T >= 2048 && run_layers_ > 0) start_file_ahead();
         }
         ahead_primed_ = false;
         if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
@@ -307,38 +322,195 @@ public:
         std::vector<int> used;
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
+        auto& pp = pf_prof();
+        const bool prof = pp.enabled && il >= 0 && il < 64;
+        using Clk = std::chrono::steady_clock;
+        auto us_of = [](Clk::time_point a, Clk::time_point b) -> uint64_t {
+            return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+        };
+        Clk::time_point t_plan0 = prof ? Clk::now() : Clk::time_point{};
         Share share;
+        const size_t used_before = used.size();
         if (tier_ && !plan_share(il, T, x, by, used, share, map_h, stream, err)) return false;
+        Clk::time_point t_main0 = prof ? Clk::now() : Clk::time_point{};
+        uint64_t u_d2h = 0, u_file = 0;
 
         const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                                mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
         if (!used.empty()) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
 
+        const int tl = il - tier_lo_;
+        const bool use_pf_ring = pf_on_ && tl >= 0 && tl < (int) pf_idx_.size();
+        // Partition `used` into non-peer (VRAM -> RAM -> ring/file) followed by stolen `from_peer` experts
+        // (round-robined across Volta cards, heaviest first). All stolen D2Hs that fit in `steal_buf_` (top of
+        // PromptHost::ring, up to 64 experts = 512 MiB pinned) are queued immediately at t=0 so both V100 PCIe 3.0
+        // links stream continuously in the background while GPU0 computes all local/RAM/ring batches!
+        size_t non_peer_end = used.size();
+        if (tier_ && !used.empty()) {
+            std::vector<int> dev_loc, pin_loc, ring_loc;
+            const size_t np_cards = tier_->peers().size();
+            std::vector<std::vector<int>> peer_loc(np_cards);
+            bool any_from_peer = false;
+            for (int e : used) {
+                const core::ExpertTier::Source src = tier_->locate(tl, e);
+                if (src.dev) dev_loc.push_back(e);
+                else if (src.pinned) pin_loc.push_back(e);
+                else if (src.peer && src.peer_card >= 0 && (size_t) src.peer_card < np_cards) {
+                    peer_loc[(size_t) src.peer_card].push_back(e);
+                    any_from_peer = true;
+                } else {
+                    ring_loc.push_back(e);
+                }
+            }
+            if (any_from_peer) {
+                for (auto& pv : peer_loc) {
+                    std::sort(pv.begin(), pv.end(), [&](int a, int b) {
+                        return by[(size_t) a].size() > by[(size_t) b].size();
+                    });
+                }
+                std::vector<int> reord;
+                reord.reserve(used.size());
+                reord.insert(reord.end(), dev_loc.begin(), dev_loc.end());
+                reord.insert(reord.end(), pin_loc.begin(), pin_loc.end());
+                reord.insert(reord.end(), ring_loc.begin(), ring_loc.end());
+                non_peer_end = reord.size();
+                size_t max_pv = 0;
+                for (const auto& pv : peer_loc) max_pv = std::max(max_pv, pv.size());
+                for (size_t k = 0; k < max_pv; ++k)
+                    for (size_t c = 0; c < np_cards; ++c)
+                        if (k < peer_loc[c].size()) reord.push_back(peer_loc[c][k]);
+                used.swap(reord);
+            }
+        }
+
+        // Pre-partition `used` into launch batches (keeping non-peer and stolen batches separate).
+        struct BatchSpec {
+            size_t b0;
+            int nb;
+            int64_t rows;
+            int64_t max_rows;
+            bool stolen_preissued = false;
+            int steal_slot0 = -1;
+            int64_t marks[4] = {-1, -1, -1, -1};
+        };
+        std::vector<BatchSpec> batches;
+        auto push_range = [&](size_t start, size_t stop) {
+            for (size_t b0 = start; b0 < stop;) {
+                int nb = 0;
+                int64_t rows = 0, max_rows = 0;
+                while (b0 + (size_t) nb < stop && nb < kStageExperts) {
+                    const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
+                    if (nb > 0 && rows + c > max_rows_) break;
+                    rows += c;
+                    max_rows = std::max(max_rows, c);
+                    ++nb;
+                }
+                batches.push_back({b0, nb, rows, max_rows});
+                b0 += (size_t) nb;
+            }
+        };
+        push_range(0, non_peer_end);
+        const size_t first_stolen_batch = batches.size();
+        push_range(non_peer_end, used.size());
+
+        // Kick off continuous full-layer D2H for all stolen batches fitting in `steal_buf_` right now!
+        bool used_steal_buf = false;
+        if (first_stolen_batch < batches.size() && steal_buf_ && steal_cap_ >= kStageExperts) {
+            cudaEventSynchronize(steal_done_);
+            const auto& ps = tier_->peers();
+            int sslot = 0;
+            for (size_t bi = first_stolen_batch; bi < batches.size(); ++bi) {
+                BatchSpec& bs = batches[bi];
+                if (sslot + bs.nb > steal_cap_) break;
+                bs.stolen_preissued = true;
+                bs.steal_slot0 = sslot;
+                uint32_t touched = 0;
+                for (int q = 0; q < bs.nb; ++q) {
+                    const int e = used[bs.b0 + (size_t) q];
+                    const core::ExpertTier::Source src = tier_->locate(tl, e);
+                    if (src.peer && src.peer_card >= 0) {
+                        ps[(size_t) src.peer_card]->copy_dev_to_host(
+                            src.peer, steal_buf_ + slot_ * (size_t) (sslot + q), L.bytes);
+                        touched |= (1u << src.peer_card);
+                    }
+                }
+                for (size_t c = 0; c < ps.size() && c < 4; ++c) {
+                    if (touched & (1u << c)) bs.marks[c] = ps[c]->mark_in();
+                }
+                sslot += bs.nb;
+                used_steal_buf = true;
+            }
+        }
+
+        struct PeerCopy { int q; int card; const uint8_t* ptr; };
+        auto issue_peer_d2h = [&](const BatchSpec& bs, Stage& stg, std::vector<PeerCopy>& out_pc) -> uint32_t {
+            out_pc.clear();
+            uint32_t touched = 0;
+            if (!tier_ || bs.stolen_preissued) return 0;
+            const auto& ps = tier_->peers();
+            for (int q = 0; q < bs.nb; ++q) {
+                const int e = used[bs.b0 + (size_t) q];
+                const core::ExpertTier::Source src = tier_->locate(tl, e);
+                if (!src.dev && !src.pinned && src.peer && src.peer_card >= 0) {
+                    out_pc.push_back({q, (int) src.peer_card, src.peer});
+                    ps[(size_t) src.peer_card]->copy_dev_to_host(src.peer, stg.host + slot_ * (size_t) q, L.bytes);
+                    touched |= (1u << src.peer_card);
+                }
+            }
+            return touched;
+        };
+
+        std::vector<PeerCopy> cur_peer, next_peer;
+        uint32_t cur_touched = 0, next_touched = 0;
+        if (!batches.empty() && !batches[0].stolen_preissued && non_peer_end == 0) {
+            Stage& B0 = stage_[launch_ & 1];
+            cudaEventSynchronize(B0.copied);
+            cur_touched = issue_peer_d2h(batches[0], B0, cur_peer);
+        }
+
         // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
         int64_t pos = 0;
         size_t bnd_off = 0;
-        for (size_t b0 = 0; b0 < used.size();) {
-            // experts of this launch: up to kStageExperts, up to max_rows_ rows
-            int nb = 0;
-            int64_t rows = 0, max_rows = 0;
-            while (b0 + (size_t) nb < used.size() && nb < kStageExperts) {
-                const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
-                if (nb > 0 && rows + c > max_rows_) break;
-                rows += c;
-                max_rows = std::max(max_rows, c);
-                ++nb;
-            }
+        for (size_t bi = 0; bi < batches.size(); ++bi) {
+            const BatchSpec& bs = batches[bi];
+            const size_t b0 = bs.b0;
+            const int nb = bs.nb;
+            const int64_t rows = bs.rows, max_rows = bs.max_rows;
             Stage& B = stage_[launch_++ & 1];
-            cudaEventSynchronize(B.copied);                  // the pinned staging of the launch before last is free
-            cudaStreamWaitEvent(copy_, B.done, 0);           // so is its device buffer
+            if (bi > 0) {
+                cur_peer.swap(next_peer);
+                cur_touched = next_touched;
+                next_touched = 0;
+            }
+            if (bs.stolen_preissued) {
+                Clk::time_point td0 = prof ? Clk::now() : Clk::time_point{};
+                const auto& ps = tier_->peers();
+                for (size_t c = 0; c < ps.size() && c < 4; ++c) {
+                    if (bs.marks[c] >= 0 && !ps[c]->read_until(bs.marks[c], err)) return false;
+                }
+                if (prof) u_d2h += us_of(td0, Clk::now());
+            } else if (cur_touched) {
+                Clk::time_point td0 = prof ? Clk::now() : Clk::time_point{};
+                const auto& ps = tier_->peers();
+                for (size_t c = 0; c < ps.size(); ++c) {
+                    if ((cur_touched & (1u << c)) && !ps[c]->read_wait(err)) return false;
+                }
+                if (prof) u_d2h += us_of(td0, Clk::now());
+            }
+            // Fallback 1-batch-ahead D2H only for overflow stolen batches that didn't fit in `steal_buf_`.
+            if (bi + 1 < batches.size() && bi + 1 >= first_stolen_batch && !batches[bi + 1].stolen_preissued) {
+                Stage& Bnext = stage_[launch_ & 1];
+                cudaEventSynchronize(Bnext.copied);
+                next_touched = issue_peer_d2h(batches[bi + 1], Bnext, next_peer);
+            }
+            cudaStreamWaitEvent(copy_, B.done, 0);    // B.blobs device buffer is free
             std::vector<int> from_file;
-            struct PeerCopy { int q; int card; const uint8_t* ptr; };
-            std::vector<PeerCopy> from_peer;
+            int64_t max_ring_seq = -1;
             for (int q = 0; q < nb; ++q) {
                 const int e = used[b0 + (size_t) q];
                 uint8_t* dst = B.blobs + staged_stride(el) * (size_t) q;
                 core::ExpertTier::Source src;
-                if (tier_) src = tier_->locate(il - tier_lo_, e);
+                if (tier_) src = tier_->locate(tl, e);
                 if (src.dev && zero_copy) {
                     B.h_w_gu[q] = src.dev;
                     B.h_w_dn[q] = (const uint8_t*) src.dev + L.down_off;
@@ -351,7 +523,15 @@ public:
                     B.h_w_gu[q] = dst;
                     B.h_w_dn[q] = dst + L.down_off;
                 } else if (src.peer && src.peer_card >= 0) {
-                    from_peer.push_back({q, (int) src.peer_card, src.peer});
+                    if (bs.stolen_preissued) {
+                        cudaMemcpyAsync(dst, steal_buf_ + slot_ * (size_t) (bs.steal_slot0 + q), L.bytes,
+                                        cudaMemcpyHostToDevice, copy_);
+                    }
+                    B.h_w_gu[q] = dst;
+                    B.h_w_dn[q] = dst + L.down_off;
+                } else if (use_pf_ring && pf_idx_[(size_t) tl][(size_t) e] >= 0) {
+                    const int64_t seq = pf_base_[(size_t) tl] + pf_idx_[(size_t) tl][(size_t) e];
+                    if (seq > max_ring_seq) max_ring_seq = seq;
                     B.h_w_gu[q] = dst;
                     B.h_w_dn[q] = dst + L.down_off;
                 } else {
@@ -360,21 +540,27 @@ public:
                     B.h_w_dn[q] = dst + L.down_off;
                 }
             }
-            if (!from_peer.empty()) {
-                uint32_t touched = 0;
-                const auto& ps = tier_->peers();
-                for (const PeerCopy& pc : from_peer) {
-                    ps[(size_t) pc.card]->copy_dev_to_host(pc.ptr, B.host + slot_ * (size_t) pc.q, L.bytes);
-                    touched |= (1u << pc.card);
-                }
-                for (size_t c = 0; c < ps.size(); ++c) {
-                    if ((touched & (1u << c)) && !ps[c]->read_wait(err)) return false;
-                }
-                for (const PeerCopy& pc : from_peer)
+            if (!cur_peer.empty()) {
+                for (const PeerCopy& pc : cur_peer)
                     cudaMemcpyAsync(B.blobs + staged_stride(el) * (size_t) pc.q, B.host + slot_ * (size_t) pc.q, L.bytes,
                                     cudaMemcpyHostToDevice, copy_);
             }
+            if (max_ring_seq >= 0) {
+                Clk::time_point tf0 = prof ? Clk::now() : Clk::time_point{};
+                if (!wait_ready(max_ring_seq, err)) return false;
+                if (prof) u_file += us_of(tf0, Clk::now());
+                for (int q = 0; q < nb; ++q) {
+                    const int e = used[b0 + (size_t) q];
+                    const core::ExpertTier::Source src = tier_->locate(tl, e);
+                    if (!src.dev && !src.pinned && !src.peer && pf_idx_[(size_t) tl][(size_t) e] >= 0) {
+                        const int64_t seq = pf_base_[(size_t) tl] + pf_idx_[(size_t) tl][(size_t) e];
+                        cudaMemcpyAsync(B.blobs + staged_stride(el) * (size_t) q,
+                                        ring_ + (size_t) (seq % ring_pieces_) * slot_, L.bytes, cudaMemcpyHostToDevice, copy_);
+                    }
+                }
+            }
             if (!from_file.empty()) {
+                Clk::time_point tf0 = prof ? Clk::now() : Clk::time_point{};
                 std::atomic<bool> read_ok{true};
                 std::atomic<size_t> next{0};
                 auto worker = [&] {
@@ -382,7 +568,7 @@ public:
                         const int q = from_file[i];
                         const int e = used[b0 + (size_t) q];
                         const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), B.host + slot_ * (size_t) q, L.bytes, off)) read_ok = false;
+                        if (!pread_blob(B.host + slot_ * (size_t) q, L.bytes, off, false)) read_ok = false;
                     }
                 };
                 std::vector<std::thread> th;
@@ -396,6 +582,7 @@ public:
                 for (int q : from_file)
                     cudaMemcpyAsync(B.blobs + staged_stride(el) * (size_t) q, B.host + slot_ * (size_t) q, L.bytes,
                                     cudaMemcpyHostToDevice, copy_);
+                if (prof) u_file += us_of(tf0, Clk::now());
             }
             if (zero_copy) {
                 cudaMemcpyAsync(B.w_gu, B.h_w_gu, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, copy_);
@@ -454,12 +641,53 @@ public:
             d.ld_dst = g_.n_embd;
             ctx_.run(d, st);
             cudaEventRecord(B.done, st);
-            b0 += (size_t) nb;
             pos += rows;
+        }
+        if (used_steal_buf) cudaEventRecord(steal_done_, copy_);
+        // Release all ring pieces belonging to layer `tl` once its H2D copies on `copy_` complete.
+        if (use_pf_ring && pf_base_[(size_t) tl + 1] > pf_base_[(size_t) tl]) {
+            cudaEvent_t ev = nullptr;
+            if (!pf_events_.empty()) {
+                ev = pf_events_.back();
+                pf_events_.pop_back();
+            } else if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                err = "deepseek41: cannot create a ring event";
+                return false;
+            }
+            cudaEventRecord(ev, copy_);
+            pf_out_.emplace_back(ev, pf_base_[(size_t) tl + 1]);
+            release_done(false);
         }
         if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1)   // the pinned staging is shared: the card's DMA out
             cudaStreamSynchronize(copy_);                         // of it must end before the other card stages into it
-        if (!finish_share(share, stream, err)) return false;
+        if (prof) cudaStreamSynchronize(st);
+        Clk::time_point t_main1 = prof ? Clk::now() : Clk::time_point{};
+        if (prof) {
+            share.join();
+            for (int c : share.peer_cards) {
+                Clk::time_point tc0 = Clk::now();
+                if (!tier_->share_at(c)->join(stream, err)) return false;
+                cudaStreamSynchronize(st);
+                if (c >= 0 && c < 4) pp.us_pcard[il][c] += us_of(tc0, Clk::now());
+            }
+            if (!share.pair.empty()) {
+                const size_t nrows = share.pair.size(), n = (size_t) g_.n_embd;
+                cudaMemcpyAsync(rows_ + (size_t) share.cpu_at * n, hrows_, nrows * n * 4, cudaMemcpyHostToDevice, st);
+            }
+            Clk::time_point t_join1 = Clk::now();
+            pp.calls[il]++;
+            pp.main_exps[il] += (uint64_t) used.size();
+            pp.peer_exps[il] += (uint64_t) (used_before > used.size() ? used_before - used.size() : 0);
+            pp.main_rows[il] += (uint64_t) pos;
+            pp.peer_rows[il] += (uint64_t) ((int64_t) T * K > pos ? (int64_t) T * K - pos : 0);
+            pp.us_plan[il] += us_of(t_plan0, t_main0);
+            pp.us_main[il] += us_of(t_main0, t_main1);
+            pp.us_steal_d2h[il] += u_d2h;
+            pp.us_file_io[il] += u_file;
+            pp.us_peer_join[il] += us_of(t_main1, t_join1);
+        } else {
+            if (!finish_share(share, stream, err)) return false;
+        }
         cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
         cudaEventRecord(h_done_[buf], st);
         weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
@@ -639,8 +867,10 @@ private:
         const size_t n = (size_t) g_.n_embd;
         std::vector<uint8_t> stays((size_t) g_.n_expert, 0);
         int rows = 0;
-        // the CPU's: one-row experts, then two-row ones, while the bus would still carry as many experts as it has rows
+        // the CPU's: one-row experts, then two-row ones, only in genuinely short chunks (at large T copying
+        // T * n_embd * 4 bytes of FP32 activations synchronously over PCIe costs ~5-7 ms/layer for a few rows!)
         std::vector<int32_t> tok_row((size_t) T, -1);
+        if (T <= 512) {
         for (int c = 1; c <= kCpuRows; ++c) {
             for (int e : used) {
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
@@ -664,6 +894,7 @@ private:
                 stays[(size_t) e] = 1;
                 s.cpu_rows += c;
             }
+        }
         }
         // the peer card(s): their own resident experts, plus RAM experts to the fastest peer where that prices lower
         const int np = (int) tier_->shares().size();
@@ -692,17 +923,31 @@ private:
             }
             static const int steal_pct = [] {
                 const char* e = std::getenv("BASALT_PREFILL_STEAL_PCT");
-                return (e && *e) ? std::atoi(e) : 45;
+                return (e && *e) ? std::atoi(e) : 90;
             }();
-            if (tier_->sharded_peers() && steal_pct > 0 && T >= 1024) {
-                // On large prefills, Volta peers are ~4-6x slower per row than RTX 5080.
-                // Steal the heaviest (most-rows) experts from each Volta peer back to RTX 5080 (transferred over dual PCIe 3.0 x16 @ ~24 GB/s).
+            if (tier_->sharded_peers() && steal_pct > 0 && T >= 1500) {
+                // On large prefills, Volta peers are ~4-6x slower per row than RTX 5080/5070 Ti.
+                // Steal the heaviest (most-rows) experts from each Volta peer back to RTX 5080, balancing remaining
+                // rows across Volta cards to the smallest card's budget so V100-PCIe (101 exps) doesn't straggle
+                // behind V100-SXM2 (81 exps).
+                static const int64_t min_steal_rows = [] {
+                    const char* e = std::getenv("BASALT_PREFILL_MIN_STEAL_ROWS");
+                    return (e && *e) ? (int64_t) std::atoi(e) : 64;
+                }();
+                int64_t min_volta_rows = -1;
+                for (int c = 0; c < np; ++c) {
+                    if (c == ram_card || peer_by_card[(size_t) c].size() <= 1) continue;
+                    int64_t tot_r = 0;
+                    for (int e : peer_by_card[(size_t) c]) tot_r += (int64_t) by[(size_t) e].size();
+                    if (min_volta_rows < 0 || tot_r < min_volta_rows) min_volta_rows = tot_r;
+                }
+                const int64_t keep_budget = min_volta_rows > 0 ? min_volta_rows * (100 - steal_pct) / 100 : 0;
                 for (int c = 0; c < np; ++c) {
                     if (c == ram_card || peer_by_card[(size_t) c].size() <= 1) continue;
                     auto& vec = peer_by_card[(size_t) c];
                     int64_t tot_r = 0;
                     for (int e : vec) tot_r += (int64_t) by[(size_t) e].size();
-                    const int64_t target_steal = tot_r * steal_pct / 100;
+                    const int64_t target_steal = std::max<int64_t>(0, tot_r - keep_budget);
                     std::sort(vec.begin(), vec.end(), [&](int a, int b) {
                         return by[(size_t) a].size() > by[(size_t) b].size();
                     });
@@ -711,7 +956,7 @@ private:
                     while (drop + 1 < vec.size() && stolen_r < target_steal) {
                         const int e = vec[drop];
                         const int64_t cr = (int64_t) by[(size_t) e].size();
-                        if (cr < 32) break;   // only worth DMA-ing experts with enough rows to amortize PCIe transfer
+                        if (cr < min_steal_rows) break;   // only worth DMA-ing experts with enough rows to amortize PCIe transfer
                         stolen_r += cr;
                         main_rows += cr;
                         main_bytes += (double) el.blob_bytes;
@@ -727,10 +972,15 @@ private:
                 std::reverse(ram.begin(), ram.end());   // the main card walks ids upward, the peer takes from the top
                 std::vector<int64_t> ram_rows;
                 for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
-                const int take = tier_->sharded_peers()
-                                     ? tier_->peer_take_card(ram_card, tl, ram_rows, main_rows, main_bytes, fast_peer_rows, 0,
-                                                             prefillp::kPreRouteCycles)
-                                     : peer_count(tl, ram_rows, main_rows, main_bytes, fast_peer_rows);
+                int take = tier_->sharded_peers()
+                               ? tier_->peer_take_card(ram_card, tl, ram_rows, main_rows, main_bytes, fast_peer_rows, 0,
+                                                       prefillp::kPreRouteCycles)
+                               : peer_count(tl, ram_rows, main_rows, main_bytes, fast_peer_rows);
+                static const int ram_extra = [] {
+                    const char* e = std::getenv("BASALT_PREFILL_RAM_EXTRA");
+                    return (e && *e) ? std::atoi(e) : 20;
+                }();
+                if (ram_extra > 0 && T >= 1500) take = std::min<int>((int) ram.size(), take + ram_extra);
                 if (take > 0) {
                     peer_by_card[(size_t) ram_card].insert(peer_by_card[(size_t) ram_card].end(), ram.begin(), ram.begin() + take);
                     any_peer = true;
@@ -743,6 +993,30 @@ private:
         used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
         int64_t at = 0;
         for (int e : used) at += (int64_t) by[(size_t) e].size();
+        static const bool share_peer_act = [] {
+            const char* e = std::getenv("BASALT_SHARE_PEER_ACT");
+            return !(e && e[0] == '0' && e[1] == 0);
+        }();
+        int primary_card = -1;
+        if (share_peer_act && np > 1) {
+            int active_cnt = 0;
+            for (int c = 0; c < np; ++c) {
+                if (!peer_by_card[(size_t) c].empty()) {
+                    if (primary_card < 0) primary_card = c;
+                    ++active_cnt;
+                }
+            }
+            if (active_cnt > 1) {
+                prefill::PeerShare* ps0 = tier_->share_at(primary_card);
+                for (int c = 0; c < np; ++c) {
+                    if (c == primary_card) continue;
+                    ps0->wait_peer_activations_from(*tier_->share_at(c));
+                    if (!peer_by_card[(size_t) c].empty()) {
+                        tier_->share_at(c)->use_external_activations(ps0->host_activations(), ps0->activations_event());
+                    }
+                }
+            }
+        }
         for (int c = 0; c < np; ++c) {
             if (peer_by_card[(size_t) c].empty()) continue;
             if (!start_peer_card(c, il, T, x, by, peer_by_card[(size_t) c], at, at, map_h, stream, err)) return false;
@@ -811,6 +1085,45 @@ private:
                 for (int i = 0; i < take; ++i) on_peer_[(size_t) l][(size_t) ram[(size_t) i]] = (int8_t) ram_card;
             }
         }
+    }
+
+    // Async SSD ring prefetcher for non-ahead `routed()` chunks (T >= 256): streams file-only experts into the
+    // already-allocated pinned PromptHost::ring across all layers without consuming any extra GPU VRAM.
+    bool start_file_ahead() {
+        static const bool env_on = [] {
+            const char* e = std::getenv("BASALT_PREFILL_SSD_AHEAD");
+            return !(e && e[0] == '0' && e[1] == 0);
+        }();
+        if (!env_on || !tier_ || run_layers_ <= 0) return false;
+        const PromptHost& host = m_.prompt_host();
+        ring_ = host.ring;
+        ring_pieces_ = host.ring_pieces - steal_cap_;
+        if (!ring_ || ring_pieces_ < kStageExperts) return false;
+        const int nl = run_layers_;
+        pf_idx_.assign((size_t) nl, std::vector<int32_t>((size_t) g_.n_expert, -1));
+        pf_list_.assign((size_t) nl, {});
+        pf_base_.assign((size_t) nl + 1, 0);
+        for (int l = 0; l < nl; ++l) {
+            for (int e = 0; e < g_.n_expert; ++e) {
+                const core::ExpertTier::Source src = tier_->locate(l, e);
+                if (src.dev || src.pinned || src.peer) continue;
+                pf_idx_[(size_t) l][(size_t) e] = (int32_t) pf_list_[(size_t) l].size();
+                pf_list_[(size_t) l].push_back(e);
+            }
+            pf_base_[(size_t) l + 1] = pf_base_[(size_t) l] + (int64_t) pf_list_[(size_t) l].size();
+        }
+        pf_on_ = false;
+        if (pf_base_.back() == 0) return false;
+        cudaStreamSynchronize(copy_);
+        for (const auto& o : pf_out_) pf_events_.push_back(o.first);
+        pf_out_.clear();
+        pf_ready_ = 0;
+        pf_released_ = 0;
+        pf_failed_ = false;
+        pf_stop_ = false;
+        pf_on_ = true;
+        pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
+        return true;
     }
 
     // Brings the experts only the file holds, in the order the products take them, a ring's worth ahead of them into
@@ -1190,7 +1503,7 @@ private:
                 auto worker = [&] {
                     for (size_t i; (i = next.fetch_add(1)) < i1;) {
                         const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes;
-                        if (!platform::pread_all(m_.experts_fd(), at(i), el.blob_bytes, off)) ok = false;
+                        if (!pread_blob(at(i), el.blob_bytes, off)) ok = false;
                     }
                 };
                 std::vector<std::thread> th;
@@ -1243,7 +1556,44 @@ private:
         return true;
     }
 
+    // Unbuffered O_DIRECT blob read (bypasses OS page cache for ~2x NVMe throughput when RAM is tight),
+    // with per-thread 4K-aligned bounce buffer for unaligned offsets and buffered fallback.
+    bool pread_blob(uint8_t* dst, size_t bytes, uint64_t off, bool unbuffered = true) const {
+        if (unbuffered && unbuf_fd_ >= 0) {
+            constexpr uint64_t kA = 4096;
+            const uint64_t lo = off & ~(kA - 1);
+            const uint64_t hi = (off + bytes + kA - 1) & ~(kA - 1);
+            const size_t len = (size_t) (hi - lo);
+            if (lo == off && len == bytes && (((uintptr_t) dst) & (kA - 1)) == 0) {
+                if (platform::pread_all(unbuf_fd_, dst, len, lo)) return true;
+            } else {
+                struct Bounce {
+                    uint8_t* p = nullptr;
+                    size_t cap = 0;
+                    ~Bounce() { if (p) platform::free_aligned(p); }
+                    uint8_t* ensure(size_t need) {
+                        if (need > cap) {
+                            if (p) platform::free_aligned(p);
+                            cap = (need + 65535) & ~size_t(65535);
+                            p = (uint8_t*) platform::alloc_aligned(cap, 4096);
+                        }
+                        return p;
+                    }
+                };
+                thread_local Bounce b;
+                if (uint8_t* buf = b.ensure(len)) {
+                    if (platform::pread_all(unbuf_fd_, buf, len, lo)) {
+                        std::memcpy(dst, buf + (size_t) (off - lo), bytes);
+                        return true;
+                    }
+                }
+            }
+        }
+        return platform::pread_all(m_.experts_fd(), dst, bytes, off);
+    }
+
     const DsModel& m_;
+    int unbuf_fd_ = -1;
     const Geometry& g_;
     LayerOps& ops_;
     core::ExpertTier* tier_ = nullptr;
@@ -1275,6 +1625,9 @@ private:
     bool pf_on_ = false, pf_stop_ = false, pf_failed_ = false;
     uint8_t* ring_ = nullptr;                  // the tier's PromptHost ring
     int64_t ring_pieces_ = 0;
+    uint8_t* steal_buf_ = nullptr;             // top slice of PromptHost::ring reserved for continuous V100 steal D2H
+    int steal_cap_ = 0;
+    cudaEvent_t steal_done_ = nullptr;
     std::deque<std::pair<cudaEvent_t, int64_t>> pf_out_;   // copies out of the ring in flight: event, pieces done after it
     std::vector<cudaEvent_t> pf_events_;                  // events free for reuse
     std::vector<std::vector<int32_t>> pf_idx_;

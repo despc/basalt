@@ -282,10 +282,23 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     }
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
+    if (const char* vh = std::getenv("BASALT_VICTIM_HALF_LIFE"); vh && *vh) s.victim_half_life = std::atoi(vh);
     s.admit_margin = kAdmitMargin;
+    if (const char* am = std::getenv("BASALT_ADMIT_MARGIN"); am && *am) s.admit_margin = std::atoi(am);
+    s.admit_uses = 2;
+    if (const char* ae = std::getenv("BASALT_ADMIT_USES"); ae && *ae) s.admit_uses = std::atoi(ae);
     s.fetch_scratch = 8;    // non-evicting PCIe fetch scratch on main GPU (~65 MiB, keeps all 22 hot copy slots)
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
+    {
+        // On <=20 GiB main GPUs, plan_chunk never exceeds kHomeChunk (8192); sizing PeerShare to kHomeChunk saves
+        // ~47 MiB VRAM per peer (~6 more resident experts on 16 GiB peers) and ~141 MiB pinned host RAM.
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, card_device(card)) == cudaSuccess &&
+            prop.totalGlobalMem <= (20ull << 30)) {
+            s.share_max_tokens = prefillp::kHomeChunk;
+        }
+    }
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's

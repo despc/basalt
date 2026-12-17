@@ -45,11 +45,17 @@ constexpr int kWindowRowPtrs = 512;
 struct WindowRowPtrs {
     const float* p[kWindowRowPtrs];
 };
+constexpr int kSmallWindowRowPtrs = 64;
+struct SmallWindowRowPtrs {
+    const float* p[kSmallWindowRowPtrs];
+};
 
 /// out[t][i] = sum_k w[t * n_rows + k] * r.p[t * n_rows + k][i] (+ add[t][i]), for t < n_tokens; each token sums in the
 /// same order as weighted_sum_row_ptrs.
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add = nullptr);
+void weighted_sum_window_small(const SmallWindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
+                               void* stream, const float* add = nullptr);
 
 /// out[r] = index of the first largest of x[r][0..n) for r < n_rows (one launch per row, sharing `ws`).
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);

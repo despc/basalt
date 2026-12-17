@@ -107,6 +107,14 @@ public:
     /// the routing: quantized for `gu_type` into the mapped host buffer and copied to the second card as soon as they are.
     /// `run` then takes them as they are (the same bytes) when its x, n_tokens and type match. False: not sent.
     bool send_activations(int gu_type, const float* x, int n_tokens, void* main_stream);
+    /// Mapped host buffer holding this share's quantized activations, and the main-device event recorded when they are ready.
+    const void* host_activations() const;
+    void* activations_event() const;
+    /// Makes the next `run()` read quantized activations from `ext_hxq` after `ext_ev_xq` (recorded on `main_device`)
+    /// instead of quantizing and copying `x` on `main_device` again.
+    void use_external_activations(const void* ext_hxq, void* ext_ev_xq);
+    /// Makes this share's next activation write wait for `other`'s peer card to finish reading the shared host buffer.
+    void wait_peer_activations_from(const PeerShare& other);
 
 private:
     struct Impl;

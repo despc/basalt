@@ -60,6 +60,11 @@ void dspark_markov_gather(const uint16_t* w1, const int32_t* tok, float* out, vo
 void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logits, int n_vocab, float* col,
                         void* stream);
 
+/// Fused Markov gather + bias + argmax: writes w1p = w1[tok_in[0]], computes argmax_v (logits[v] + w2[v] . w1p)
+/// into tok_out[0] without materializing the full vocab vector in global memory (`scratch` holds >= 2048 floats).
+void dspark_markov_bias_argmax(const uint16_t* w1, const uint16_t* w2, const int32_t* tok_in, float* w1p,
+                               const float* logits, int n_vocab, float* scratch, int32_t* tok_out, void* stream);
+
 /// *out = sigmoid(w[0..n_hidden) . h + w[n_hidden..n_hidden+256) . w1p).
 void dspark_conf(const float* w, const float* h, const float* w1p, int n_hidden, float* out, void* stream);
 

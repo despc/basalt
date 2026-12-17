@@ -3503,19 +3503,30 @@ int exp_lb_level() {
 // more loads in flight (V100, a 192-expert model: +8 to +10 % in decode), kGu2MinBlocks' 3 elsewhere. The same
 // arithmetic in the same order: only the register allocation changes.
 int gu2_minb() {
-    static int v = -1;
-    if (v < 0) {
+    static const int env_all = [] {
         const char* e = std::getenv("BASALT_GU2_MINB");
         const int n = (e != nullptr && *e != 0) ? std::atoi(e) : 0;
-        if (n >= 1 && n <= 4) {
-            v = n;
-        } else {
-            int dev = 0, major = 0;
-            const bool ok = cudaGetDevice(&dev) == cudaSuccess &&
-                            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
-            if (!ok) (void) cudaGetLastError();
-            v = ok && major == 7 ? 2 : 3;
-        }
+        return (n >= 1 && n <= 4) ? n : 0;
+    }();
+    if (env_all > 0) return env_all;
+    static const int env_fast = [] {
+        const char* e = std::getenv("BASALT_GU2_MINB_FAST");
+        const int n = (e != nullptr && *e != 0) ? std::atoi(e) : 0;
+        return (n >= 1 && n <= 4) ? n : 3;
+    }();
+    static int per_dev[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        (void) cudaGetLastError();
+        return env_fast;
+    }
+    int v = per_dev[dev];
+    if (v == 0) {
+        int major = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = (ok && major == 7) ? 2 : env_fast;
+        per_dev[dev] = v;
     }
     return v;
 }

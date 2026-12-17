@@ -572,9 +572,7 @@ struct DsparkDrafter::Impl {
         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
         const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the argmax of row i
         for (int i = 0; i < n; ++i) {
-            dspark_markov_gather(w1, tok0 + i, w1p, st);
-            dspark_markov_bias(w2, w1p, logits + (size_t) i * V, (int) V, col, st);
-            argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
+            dspark_markov_bias_argmax(w1, w2, tok0 + i, w1p, logits + (size_t) i * V, (int) V, col, dtok + i + 1, st);
             dspark_conf(conf_w, hcout + (size_t) i * kN, w1p, kN, dconf + i, st);
         }
         cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);

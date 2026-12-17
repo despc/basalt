@@ -291,6 +291,7 @@ int64_t PeerExperts::mark_in() {
     if (marks_.empty()) return -1;
     On on(device_);
     cudaEventRecord(marks_[(size_t) (marks_made_ % (int64_t) marks_.size())], refill_);
+    (void) cudaStreamQuery(refill_);
     return marks_made_++;
 }
 
@@ -563,6 +564,7 @@ const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t b
     On on(device_);
     cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
     cudaEventRecord(fetch_ev_, fetch_);
+    (void) cudaStreamQuery(fetch_);
     return dst;
 }
 
@@ -577,33 +579,39 @@ bool PeerExperts::fetch_busy() const {
 }
 
 bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err) {
-    Meta& m = *(Meta*) h_fplan_;
     int groups = 0, rows = 0;
-    for (int64_t i = 0; kind && i < n; ++i) {
-        if (kind[i] != 3) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i && !seen; ++j) seen = kind[j] == 3 && ids[j] == ids[i];
-        if (seen) continue;
-        int s = 0;
-        while (s < scratch_used_ && scratch_[(size_t) s] != ids[i]) ++s;
-        if (s == scratch_used_) {
-            err = "peer experts: an entry was planned in a scratch slot that holds no such expert";
-            return false;
-        }
-        m.ptr[groups] = (unsigned long long) (scratch_base_ + (uint64_t) s * scratch_bytes_);
-        m.start[groups] = rows;
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 3 && ids[j] == ids[i]) {
-                m.dst[rows] = rows;
-                m.tok[rows] = (int32_t) (j / armed_k_);
-                m.out_row[rows] = (int32_t) j;
-                ++rows;
+    bool ok = true;
+    auto fill_fmeta = [&](auto& m) {
+        for (int64_t i = 0; kind && i < n; ++i) {
+            if (kind[i] != 3) continue;
+            bool seen = false;
+            for (int64_t j = 0; j < i && !seen; ++j) seen = kind[j] == 3 && ids[j] == ids[i];
+            if (seen) continue;
+            int s = 0;
+            while (s < scratch_used_ && scratch_[(size_t) s] != ids[i]) ++s;
+            if (s == scratch_used_) {
+                err = "peer experts: an entry was planned in a scratch slot that holds no such expert";
+                ok = false;
+                return;
             }
-        ++groups;
-    }
-    m.start[groups] = rows;
-    m.count[0] = groups;
-    m.count[1] = rows;
+            m.ptr[groups] = (unsigned long long) (scratch_base_ + (uint64_t) s * scratch_bytes_);
+            m.start[groups] = rows;
+            for (int64_t j = i; j < n; ++j)
+                if (kind[j] == 3 && ids[j] == ids[i]) {
+                    m.dst[rows] = rows;
+                    m.tok[rows] = (int32_t) (j / armed_k_);
+                    m.out_row[rows] = (int32_t) j;
+                    ++rows;
+                }
+            ++groups;
+        }
+        m.start[groups] = rows;
+        m.count[0] = groups;
+        m.count[1] = rows;
+    };
+    if (n <= kCompactMetaMax) fill_fmeta(*(CompactMeta*) h_fplan_);
+    else fill_fmeta(*(Meta*) h_fplan_);
+    if (!ok) return false;
     experts_ += groups;
     entries_ += rows;
     fetched_groups_ = groups;
@@ -615,13 +623,22 @@ bool PeerExperts::run_fetched(std::string& err) {
     if (fetched_rows_ == 0) return true;
     On on(device_);
     const cudaStream_t s = stream_;
-    Meta* dm = (Meta*) d_fplan_;
     if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
-    // the plan alone (no rows to quantize: the share left its activations on the card), read where it is
-    basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, fplan_map_, d_fplan_, (int) (sizeof(Meta) / 4), s);
-    basalt::kernels::native_expert_grouped(armed_L_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, fetched_groups_, fetched_rows_,
-                                           d_q8_, d_scratch_, d_out_, s, fetched_groups_);
-    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
+    const bool compact = (armed_tok_ * armed_k_) <= kCompactMetaMax;
+    if (compact) {
+        CompactMeta* cm = (CompactMeta*) d_fplan_;
+        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, fplan_map_, d_fplan_, (int) (sizeof(CompactMeta) / 4), s);
+        basalt::kernels::native_expert_grouped(armed_L_, cm->ptr, cm->start, cm->count, cm->dst, cm->tok, fetched_groups_, fetched_rows_,
+                                               d_q8_, d_scratch_, d_out_, s, fetched_groups_);
+        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, cm->out_row, fetched_rows_, n_embd_, s, cm->count + 1);
+    } else {
+        Meta* dm = (Meta*) d_fplan_;
+        // the plan alone (no rows to quantize: the share left its activations on the card), read where it is
+        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, fplan_map_, d_fplan_, (int) (sizeof(Meta) / 4), s);
+        basalt::kernels::native_expert_grouped(armed_L_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, fetched_groups_, fetched_rows_,
+                                               d_q8_, d_scratch_, d_out_, s, fetched_groups_);
+        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
+    }
     launched_rows_ += fetched_rows_;
     queued_ = true;
     fetched_groups_ = fetched_rows_ = 0;

@@ -452,7 +452,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || avxvnni) && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
+    static const bool iq1_nt1 = [] {
+        const char* e = std::getenv("BASALT_IQ1_NT1");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || avxvnni || iq1_nt1) && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -529,7 +533,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
-    if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
+    static const bool iq1_nt1 = [] {
+        const char* e = std::getenv("BASALT_IQ1_NT1");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni || iq1_nt1) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
         iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

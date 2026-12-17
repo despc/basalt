@@ -1457,7 +1457,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // file-backed misses (lk.reading[i]) stay on CPU, while pinned RAM misses can share the main card's PCIe bus.
     static const int min_t_file = [] {
         const char* e = std::getenv("BASALT_BUS_MIN_T");
-        return (e && *e) ? std::atoi(e) : 3;
+        return (e && *e) ? std::atoi(e) : 1;
     }();
     if (s_.diag_tier_frozen || (reads_.is_open() && (!use_scratch || window_tokens_.load(std::memory_order_relaxed) < min_t_file))) return 0;
     int np = 0, nf = 0;
@@ -1475,8 +1475,22 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     }();
     float share = bus_share_[core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed))].load(std::memory_order_relaxed);
     if (forced_bus_share > 0.0f) share = forced_bus_share;
-    else if (sharded_peers_ && fast_peer_card_ >= 0 && window_tokens_.load(std::memory_order_relaxed) >= 2 && share < 0.55f) share = 0.55f;
+    else if (sharded_peers_ && fast_peer_card_ >= 0 && share < 0.67f) share = 0.67f;
     int left = core::policy::adaptive_bus_count(np, nf, share);
+    static const int multi_nt_cap = [] {
+        const char* e = std::getenv("BASALT_BUS_MULTI_NT");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    if (multi_nt_cap > 0 && (use || start)) {
+        int n_multi = 0;
+        for (int i = 0; i < lk.k; ++i) {
+            if (!lk.dev[i] && !lk.peer[i] && eligible(i)) {
+                const int nt = use ? use[i].nt : (start[i + 1] - start[i]);
+                if (nt >= 2) ++n_multi;
+            }
+        }
+        left = std::max(left, std::min(n_multi, multi_nt_cap));
+    }
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there; skip Volta peers (CC 7.x) which are already compute-bound on resident experts so main card (PCIe 4.0+) takes them.
     const int fetch_pc_idx = sharded_peers_ ? fast_peer_card_ : peer_card_for(layer);
@@ -1600,9 +1614,11 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        // Scratch-fetched misses (lk.fetched[i] with res_ < 0) are still cold on GPU0 and must remain eligible for promotion!
-        const bool scratch_fetched = lk.fetched[i] && lk.dev[i] && res_[(size_t) layer * n_expert_ + lk.experts[i]] < 0;
-        if ((!scratch_fetched && (lk.dev[i] || lk.fetched[i])) || lk.peer[i] || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;
+        // Scratch-fetched misses (on GPU0 OR fast peer scratch, with res_ < 0) are still cold in permanent VRAM
+        // and must remain eligible for promotion!
+        const bool scratch_fetched =
+            lk.fetched[i] && (lk.dev[i] || lk.peer[i]) && res_[(size_t) layer * n_expert_ + lk.experts[i]] < 0;
+        if ((!scratch_fetched && (lk.dev[i] || lk.peer[i] || lk.fetched[i])) || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;
         const uint8_t* src = lk.host[i] ? lk.host[i] : blob_of(layer, lk.experts[i]);
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
@@ -2015,7 +2031,27 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+        // Pick coldest RAM victim: prefer lowest usage count (looks_), then oldest stamp_,
+        // breaking ties by coldest profile rank (scanning rank_ from coldest to hottest).
+        int v = -1;
+        uint16_t best_looks = 0;
+        uint64_t best_stamp = ~0ull;
+        const bool have_looks = !looks_.empty();
+        for (int r = n_expert_ - 1; r >= 0; --r) {
+            const int cand = ranked(layer, r);
+            if (ram_idx_[base + cand] < 0) continue;
+            bool skip = false;
+            for (int j = 0; j < k; ++j) skip = skip || ids[j] == cand;
+            if (skip) continue;
+            const uint64_t st = stamp_[base + cand];
+            const uint16_t lk = have_looks ? looks_[base + cand] : 0;
+            if (v < 0 || (have_looks ? core::policy::yields_before(lk, st, best_looks, best_stamp) : st < best_stamp)) {
+                v = cand;
+                best_looks = lk;
+                best_stamp = st;
+                if (best_looks == 0 && best_stamp == 0) break;   // coldest untouched RAM expert
+            }
+        }
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;

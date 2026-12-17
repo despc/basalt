@@ -37,7 +37,8 @@ __global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float*
     out[i] = add ? s + add[i] : s;
 }
 
-__global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
+template <class Ptrs>
+__global__ void k_wsum_window(Ptrs r, const float* w, int n_rows, int n, float* out, const float* add) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int t = blockIdx.y;
@@ -140,6 +141,11 @@ void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream) {
 
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add) {
+    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
+}
+
+void weighted_sum_window_small(const SmallWindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
+                               void* stream, const float* add) {
     k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
 }
 

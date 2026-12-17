@@ -80,6 +80,10 @@ struct PeerShare::Impl {
     bool sent = false;
     int sent_tokens = 0, sent_type = -1;
     const float* sent_x = nullptr;
+    // optional shared host activations produced by another PeerShare on the same main card
+    const void* ext_hxq = nullptr;
+    cudaEvent_t ext_ev_xq = nullptr;
+    std::vector<cudaEvent_t> extra_xin_waits;
     int32_t *ident = nullptr, *tok_dev = nullptr, *bounds_dev = nullptr;
     std::unique_ptr<mmq::Context> ctx;
     // pinned, portable; the activations mapped too
@@ -509,15 +513,24 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     // the activations already sent by send_activations (the same bytes), if they are these
     const bool sent = m.sent && m.sent_x == x && m.sent_tokens == n_tokens && m.sent_type == L.gu_type;
     m.sent = false;
+    const void* const ext_hxq = m.ext_hxq;
+    const cudaEvent_t ext_ev_xq = m.ext_ev_xq;
+    m.ext_hxq = nullptr;
+    m.ext_ev_xq = nullptr;
+    std::vector<cudaEvent_t> extra_xin = std::move(m.extra_xin_waits);
+    m.extra_xin_waits.clear();
+    const bool use_ext = (ext_hxq != nullptr && ext_ev_xq != nullptr && !sent);
     if (r > 0) {   // the layer's activations into mapped host memory, once the second card has read the last layer's
         const core::OnDevice od(m.main);
         cudaError_t me = cudaSuccess;
         auto take = [&](cudaError_t e) { if (e != cudaSuccess && me == cudaSuccess) me = e; };
         take(cudaEventRecord(m.ev_x, (cudaStream_t) main_stream));
-        take(cudaStreamWaitEvent(m.s_main, m.ev_x, 0));
         take(cudaStreamWaitEvent(m.s_rows, m.ev_x, 0));
-        if (!sent) {   // unless send_activations sent them
+        if (!sent && !use_ext) {   // unless send_activations or another PeerShare already sent them
+            take(cudaStreamWaitEvent(m.s_main, m.ev_x, 0));
             take(cudaStreamWaitEvent(m.s_main, m.ev_xin, 0));
+            for (cudaEvent_t ev : extra_xin)
+                if (ev) take(cudaStreamWaitEvent(m.s_main, ev, 0));
             // block column kb of row r lies at (kb n_tokens + r) blocks: a piece's rows are a strided copy
             const size_t kb = (size_t) mmq::q8_blocks(d.n_embd);
             const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // bytes of one block
@@ -529,9 +542,9 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                                        (size_t) nr * bb, kb, cudaMemcpyDeviceToHost, m.s_main));
             }
             take(cudaEventRecord(m.ev_xq, m.s_main));
-        }   // if (!sent)
-        const cudaError_t q = cudaStreamQuery(m.s_main);
-        if (q != cudaSuccess && q != cudaErrorNotReady) take(q);
+            const cudaError_t q = cudaStreamQuery(m.s_main);
+            if (q != cudaSuccess && q != cudaErrorNotReady) take(q);
+        }   // if (!sent && !use_ext)
         if (me != cudaSuccess) {
             err = std::string("peer share: ") + cudaGetErrorString(me);
             return false;
@@ -553,8 +566,10 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         return !(e != nullptr && e[0] == '0');
     }();
     const bool act_copy = act_copy_on;
-    m.post([w, L, n_tokens, dst, r, nb, tok, bounds, wt, csr, prepared, act_copy, sent, groups = std::move(groups), nums = std::move(nums),
-            blobs = std::move(blobs)] {
+    const void* const act_src = use_ext ? ext_hxq : m.hxq;
+    const cudaEvent_t act_ev = use_ext ? ext_ev_xq : m.ev_xq;
+    m.post([w, L, n_tokens, dst, r, nb, tok, bounds, wt, csr, prepared, act_copy, sent, act_src, act_ev,
+            groups = std::move(groups), nums = std::move(nums), blobs = std::move(blobs)] {
         Impl& m = *w;
         const Dims& d = m.d;
         const cudaStream_t mr = m.s_rows, ps = m.s_prod, so = m.s_out;
@@ -567,11 +582,12 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 m.note_err(cudaStreamWaitEvent(ps, m.ev_acc_out, 0));
                 m.note_err(cudaMemsetAsync(m.acc, 0, (size_t) n_tokens * (size_t) d.n_embd * 4, ps));
             }
-            m.note_err(cudaStreamWaitEvent(ps, m.ev_xq, 0));
+            m.note_err(cudaStreamWaitEvent(ps, act_ev, 0));
             if (act_copy && !sent) {   // the layer's activations in one copy, then gathered on the card (unless already sent)
                 const size_t kb = (size_t) mmq::q8_blocks(d.n_embd);
                 const size_t bb = (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)) / kb;   // one block
-                m.note_err(cudaMemcpyAsync(m.act_dev, m.hxq, (size_t) n_tokens * bb * kb, cudaMemcpyHostToDevice, ps));
+                m.note_err(cudaMemcpyAsync(m.act_dev, act_src, (size_t) n_tokens * bb * kb, cudaMemcpyHostToDevice, ps));
+                m.note_err(cudaEventRecord(m.ev_xin, ps));   // host copy is free as soon as this peer's H2D finishes
             }
         }
         // each launch's tokens and their rows in expert order (CSR), copied once for the layer
@@ -623,7 +639,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 lv.bounds_host = bounds + l.b0;   // (Lapilli) the sums read them (Dims::combine)
                 lv.rows = l.rows;
                 lv.max_rows = l.max_rows;
-                lv.act = act_copy ? m.act_dev : m.hxq;
+                lv.act = act_copy ? m.act_dev : act_src;
                 lv.n_tokens = n_tokens;
                 lv.out = m.out[b];
                 m.products(L, lv, b, ps);
@@ -695,7 +711,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 kernels::copy_from_mapped(dst, m.hacc, (int64_t) n_tokens * d.n_embd, mr);
             cudaEventRecord(m.ev_hacc_free, mr);
         }
-        {   // the activations' host buffer is free once the layer's gathers are done
+        if (!act_copy || r == 0) {   // when act_copy && r > 0, ev_xin was already recorded after the act_dev H2D
             const core::OnDevice op(m.peer);
             m.note_err(cudaEventRecord(m.ev_xin, ps));
             m.flush_stream(ps);
@@ -757,6 +773,21 @@ void PeerShare::wait_activations(void* stream) const {
     if (m_ == nullptr) return;
     const core::OnDevice od(m_->main);
     cudaStreamWaitEvent((cudaStream_t) stream, m_->ev_xq, 0);
+}
+
+const void* PeerShare::host_activations() const { return m_ ? m_->hxq : nullptr; }
+
+void* PeerShare::activations_event() const { return m_ ? (void*) m_->ev_xq : nullptr; }
+
+void PeerShare::use_external_activations(const void* ext_hxq, void* ext_ev_xq) {
+    if (m_ == nullptr) return;
+    m_->ext_hxq = ext_hxq;
+    m_->ext_ev_xq = (cudaEvent_t) ext_ev_xq;
+}
+
+void PeerShare::wait_peer_activations_from(const PeerShare& other) {
+    if (m_ == nullptr || other.m_ == nullptr || other.m_->ev_xin == nullptr) return;
+    m_->extra_xin_waits.push_back(other.m_->ev_xin);
 }
 
 bool PeerShare::join(void* stream, std::string& err) {

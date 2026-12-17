@@ -253,6 +253,98 @@ __global__ void k_markov_bias(const uint16_t* __restrict__ w2, const float* __re
     if (lane == 0) col[warp] = logits[warp] + s;
 }
 
+constexpr int kMarkovArgmaxBlocks = 256;
+
+// Fused Markov gather + bias + block argmax: 256 persistent blocks (2048 warps) load w1[tok_in[0]] once into smem,
+// sweep all vocab rows with zero global write/read of `col`, and emit one (val, idx) pair per block.
+__global__ void __launch_bounds__(256) k_markov_bias_argmax(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                                                            const int32_t* __restrict__ tok_in, float* __restrict__ w1p,
+                                                            const float* __restrict__ logits, int n_vocab,
+                                                            float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
+    __shared__ float p[kMarkovRank];
+    __shared__ float s_val[8];
+    __shared__ int32_t s_idx[8];
+    const int tid = threadIdx.x;
+    const int32_t tok = tok_in[0];
+    const float pv = bf16f(w1[(size_t) tok * kMarkovRank + tid]);
+    p[tid] = pv;
+    if (blockIdx.x == 0) w1p[tid] = pv;
+    __syncthreads();
+
+    const int warp = tid >> 5, lane = tid & 31;
+    const int global_warp = (int) blockIdx.x * 8 + warp;
+    const int stride = (int) gridDim.x * 8;
+    const float p0 = p[lane * 8 + 0], p1 = p[lane * 8 + 1], p2 = p[lane * 8 + 2], p3 = p[lane * 8 + 3];
+    const float p4 = p[lane * 8 + 4], p5 = p[lane * 8 + 5], p6 = p[lane * 8 + 6], p7 = p[lane * 8 + 7];
+
+    float best_v = -3.402823466e+38f;
+    int32_t best_i = 0;
+    bool have = false;
+    for (int row = global_warp; row < n_vocab; row += stride) {
+        const uint4 q = *reinterpret_cast<const uint4*>(w2 + (size_t) row * kMarkovRank + lane * 8);
+        float s = 0.f;
+        s += __uint_as_float(q.x << 16) * p0;
+        s += __uint_as_float(q.x & 0xffff0000u) * p1;
+        s += __uint_as_float(q.y << 16) * p2;
+        s += __uint_as_float(q.y & 0xffff0000u) * p3;
+        s += __uint_as_float(q.z << 16) * p4;
+        s += __uint_as_float(q.z & 0xffff0000u) * p5;
+        s += __uint_as_float(q.w << 16) * p6;
+        s += __uint_as_float(q.w & 0xffff0000u) * p7;
+        s = warp_sum(s);
+        if (lane == 0) {
+            const float v = logits[row] + s;
+            if (!have || v > best_v || (v == best_v && row < best_i)) {
+                best_v = v;
+                best_i = row;
+                have = true;
+            }
+        }
+    }
+    if (lane == 0) {
+        s_val[warp] = have ? best_v : -3.402823466e+38f;
+        s_idx[warp] = have ? best_i : n_vocab;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = s_val[0];
+        int32_t bi = s_idx[0];
+        for (int w = 1; w < 8; ++w) {
+            const float v = s_val[w];
+            const int32_t idx = s_idx[w];
+            if (v > bv || (v == bv && idx < bi)) {
+                bv = v;
+                bi = idx;
+            }
+        }
+        blk_val[blockIdx.x] = bv;
+        blk_idx[blockIdx.x] = bi;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_markov_argmax_final(const float* __restrict__ blk_val,
+                                                             const int32_t* __restrict__ blk_idx, int n,
+                                                             int32_t* __restrict__ tok_out) {
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+    const int tid = threadIdx.x;
+    s_val[tid] = tid < n ? blk_val[tid] : -3.402823466e+38f;
+    s_idx[tid] = tid < n ? blk_idx[tid] : 0x7fffffff;
+    __syncthreads();
+    for (int step = 128; step > 0; step >>= 1) {
+        if (tid < step) {
+            const float v1 = s_val[tid + step];
+            const int32_t i1 = s_idx[tid + step];
+            if (v1 > s_val[tid] || (v1 == s_val[tid] && i1 < s_idx[tid])) {
+                s_val[tid] = v1;
+                s_idx[tid] = i1;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *tok_out = s_idx[0];
+}
+
 __global__ void k_conf(const float* __restrict__ w, const float* __restrict__ h, const float* __restrict__ w1p,
                        int n_hidden, float* __restrict__ out) {
     __shared__ float red[32];
@@ -379,6 +471,16 @@ void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logit
                         void* stream) {
     k_markov_bias<<<(n_vocab * 32 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(w2, w1p, logits, n_vocab, col);
     check("dspark_markov_bias");
+}
+
+void dspark_markov_bias_argmax(const uint16_t* w1, const uint16_t* w2, const int32_t* tok_in, float* w1p,
+                               const float* logits, int n_vocab, float* scratch, int32_t* tok_out, void* stream) {
+    float* blk_val = scratch;
+    int32_t* blk_idx = reinterpret_cast<int32_t*>(scratch + kMarkovArgmaxBlocks);
+    k_markov_bias_argmax<<<kMarkovArgmaxBlocks, 256, 0, (cudaStream_t) stream>>>(w1, w2, tok_in, w1p, logits, n_vocab,
+                                                                                  blk_val, blk_idx);
+    k_markov_argmax_final<<<1, kMarkovArgmaxBlocks, 0, (cudaStream_t) stream>>>(blk_val, blk_idx, kMarkovArgmaxBlocks, tok_out);
+    check("dspark_markov_bias_argmax");
 }
 
 void dspark_conf(const float* w, const float* h, const float* w1p, int n_hidden, float* out, void* stream) {
