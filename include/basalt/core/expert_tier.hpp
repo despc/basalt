@@ -168,6 +168,7 @@ public:
         const uint8_t* peer[kMaxK] = {};   ///< device blob of an expert the second card holds or fetched, else null
         const uint8_t* host[kMaxK] = {};   ///< host blob of the others (and of those the second card fetched)
         int experts[kMaxK] = {};
+        int8_t peer_card[kMaxK] = {};      ///< peer card index in peers() holding `peer[i]`, or -1
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
@@ -308,6 +309,7 @@ public:
         const uint8_t* dev = nullptr;
         const uint8_t* peer = nullptr;
         const uint8_t* pinned = nullptr;
+        int8_t peer_card = -1;
     };
     Source locate(int layer, int e) const;
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
@@ -319,6 +321,14 @@ public:
     core::PeerExperts* peer_for(int layer) const {
         return peers_.empty() ? nullptr : peers_[(size_t) layer_card_[(size_t) layer]].get();
     }
+    /// Peer card index for `layer` in non-sharded block mode.
+    int peer_card_for(int layer) const {
+        return peers_.empty() ? -1 : layer_card_[(size_t) layer];
+    }
+    /// True when multiple peer cards shard every layer's peer experts in parallel.
+    bool sharded_peers() const { return sharded_peers_; }
+    /// Index of the fastest non-Volta peer card (e.g. RTX 5070 Ti), or -1 if none.
+    int fast_peer_card() const { return fast_peer_card_; }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
@@ -327,6 +337,12 @@ public:
     prefill::PeerShare* share_for(int layer) const {
         return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
+    prefill::PeerShare* share_at(int card) const {
+        return (card >= 0 && (size_t) card < shares_.size()) ? shares_[(size_t) card].get() : nullptr;
+    }
+    const std::vector<std::unique_ptr<prefill::PeerShare>>& shares() const { return shares_; }
+    int peer_take_card(int card, int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
+                       int64_t peer_rows, int tokens, double pre_route_cycles) const;
     /// Of a prompt layer's experts in pinned RAM (`ram_rows`, in the order the second card takes them), how many the second
     /// card computes beside its own experts' `peer_rows`, against the main card's `main_rows` and bus bytes `main_bytes`, at
     /// the layer's prices (prefill::peer_take). In a ringed chunk of `tokens` rows the main card's link reads ahead while
@@ -408,7 +424,7 @@ private:
     /// `in` on its way into the second card's `slot`, its pieces waiting for an idle bus; `out`, which held it, on its
     /// way to RAM place `place`: the slot's bytes out to `to` first, then `from` in.
     struct PeerMove {
-        int layer, in, out, slot, place;
+        int layer, in, out, slot, place, card;
         uint8_t* to;
         const uint8_t* from;
         uint64_t bytes, out_off = 0, in_off = 0;
@@ -554,7 +570,15 @@ private:
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
     core::policy::PeerBlocks blocks_;             ///< card c holds the second-card homes of layers [lo[c], hi[c])
     std::vector<int> layer_card_;           ///< [layer] its card in peers_ / shares_
-    std::vector<prefill::ShareRates> rates_;    ///< [layer]
+    bool sharded_peers_ = false;            ///< true when all peer cards shard every layer in parallel
+    int fast_peer_card_ = -1;               ///< fastest non-Volta peer card index, or -1
+    std::vector<int> shard_homes_;          ///< [card] experts per layer on peer card c (sharded mode)
+    std::vector<int> shard_off_;            ///< [card] prefix sum of shard_homes_, size peers_.size() + 1
+    std::vector<int> shard_rank_to_slot_;   ///< [peer_rank 0..homes_.peer-1] -> n_slot in 0..homes_.peer-1
+    std::vector<prefill::ShareRates> rates_;      ///< [layer]
+    std::vector<prefill::ShareRates> card_rates_; ///< [card]
+    int peer_card_of_offset(int n_peer) const;
+    int32_t peer_local_slot(int layer, int n_peer) const;
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
     uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxRows rows of act_stride_

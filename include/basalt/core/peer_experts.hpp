@@ -72,6 +72,7 @@ public:
     /// `in + off` into the slot.
     void slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
     void slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
+    void copy_dev_to_host(const uint8_t* dev_src, uint8_t* host_dst, uint64_t bytes);
     /// The copies queued from now on start after `ev` (an event of any card).
     void copies_after(cudaEvent_t ev);
     bool read_wait(std::string& err);
@@ -280,6 +281,13 @@ private:
     bool plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err);
     /// The layouts whose kernels have run on this card: the first share of a layout runs them with an empty plan first
     std::vector<kernels::NativeExpertLayout> loaded_;
+    struct ArmGraph {
+        kernels::NativeExpertLayout L{};
+        int64_t n_tok = 0, k = 0, grid_groups = 0;
+        const float* x_map = nullptr;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<ArmGraph> arm_graphs_;
     /// Spins until the stream has run what was queued.
     bool idle(std::string& err);
     /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.

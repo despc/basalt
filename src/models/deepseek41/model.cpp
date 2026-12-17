@@ -99,6 +99,7 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
         for (const TensorInfo& t : g.tensors()) {
             uint64_t b = t.type == kMxfp4 ? t.elements() / kMxfp4BlockElems * kMxfp4BlockBytes : tensor_payload_bytes(t);
+            if (t.type == GGML_TYPE_MXFP8) b = core::conv_out_bytes(core::Conv::Mxfp8ToQ8_0, b);
             if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
                 b = b / t.shape.back() * (uint64_t) keep;
             bytes += b + (t.type == kMxfp4 ? kMxfp4Pad : 0);
@@ -282,6 +283,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.fetch_scratch = 8;    // non-evicting PCIe fetch scratch on main GPU (~65 MiB, keeps all 22 hot copy slots)
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
