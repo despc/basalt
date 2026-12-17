@@ -54,7 +54,17 @@ Function find(int index, const char* name) {
     return function;
 }
 
-thread_local int current_stack = 1;
+// Keep the legacy Volta-first order unless the launcher selects RTX for dense work.
+// Device ordinals must round-trip on both stacks, including on new worker threads.
+int first_stack() {
+    static const int first = [] {
+        const char* rtx = std::getenv("BASALT_RTX_FIRST");
+        return rtx && std::strcmp(rtx, "1") == 0 ? 0 : 1;
+    }();
+    return first;
+}
+
+thread_local int current_stack = first_stack();
 
 template <class Function>
 Function active(const char* name) { return find<Function>(current_stack, name); }
@@ -74,14 +84,38 @@ int count(int index) {
     return total;
 }
 
-int volta_count() {
-    static const int total = count(1);
+int first_count() {
+    static const int total = count(first_stack());
     return total;
 }
 
 Device device(int ordinal) {
-    const int boundary = volta_count();
-    return ordinal < boundary ? Device{1, ordinal} : Device{0, ordinal - boundary};
+    const int boundary = first_count();
+    const int first = first_stack();
+    return ordinal < boundary ? Device{first, ordinal} : Device{1 - first, ordinal - boundary};
+}
+
+struct Events {
+    std::mutex mutex;
+    std::unordered_map<cudaEvent_t, int> owners;
+};
+
+Events& events() {
+    static Events state;
+    return state;
+}
+
+int event_stack(cudaEvent_t event) {
+    auto& state = events();
+    const std::lock_guard lock(state.mutex);
+    const auto it = state.owners.find(event);
+    return it == state.owners.end() ? current_stack : it->second;
+}
+
+void track_event(cudaEvent_t event) {
+    auto& state = events();
+    const std::lock_guard lock(state.mutex);
+    state.owners.emplace(event, current_stack);
 }
 
 using HostAllocations = std::unordered_map<void*, size_t>;
@@ -100,13 +134,13 @@ extern "C" {
 
 cudaError_t cudaGetDeviceCount(int* out) {
     if (!out) return cudaErrorInvalidValue;
-    *out = volta_count() + count(0);
+    *out = first_count() + count(1 - first_stack());
     return cudaSuccess;
 }
 
 cudaError_t cudaGetDevice(int* out) {
     auto result = active<decltype(&cudaGetDevice)>("cudaGetDevice")(out);
-    if (result == cudaSuccess && current_stack == 0) *out += volta_count();
+    if (result == cudaSuccess && current_stack != first_stack()) *out += first_count();
     return result;
 }
 

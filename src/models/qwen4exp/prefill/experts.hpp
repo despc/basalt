@@ -131,12 +131,14 @@ struct Prefill::Run::Chunk::Experts::Group {
     void cpu_select();
     bool cpu_start();
     void prepare_products();
+    bool bind_group_weights();
     bool peer_experts();
     bool start_staging();
     const uint8_t* other_card(int32_t e);
     bool stage_one(size_t j);
     void fp4_flush();
     void flush();
+    void release_slots();
     bool compute(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
@@ -230,16 +232,12 @@ struct Prefill::Run::Chunk::Experts::Group {
     const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
     const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;
     const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
-    int stage_next = 0;
     std::vector<int> stage_of, job_of;
     Chunk::StagerDone stager_done{nullptr};
-    // In the streamed walk an MMQ group is gathered in ONE launch, after ONE wait on its last
-    // streamed copy (the copy stream is in order), and its ring slots are released by ONE event.  A
-    // wait and a record per expert would put a GPU bubble each on the compute stream.  The same bytes into the same group slots.  A ring
-    // entry the routing skipped inside an open group first gathers what the group holds so far
-    // (`flush`), so no more than a group's entries are ever held back from the issuer.
-    const bool group_gather = stream_all && use_mmq && lay.native &&
-                              MMQ_GROUP <= mmq::kGatherGroupMax;
+    // Gather native experts together, including experts already resident in the device cache.
+    // The streamed walk waits at flush; the staged walk queues each copy's wait before adding its slot.
+    const bool group_gather = use_mmq && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
+    const void* const* direct_weights = nullptr;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush

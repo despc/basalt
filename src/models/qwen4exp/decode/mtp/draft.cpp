@@ -11,11 +11,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                        float* probs, int* n_drafts) {
     if (relay_src_ != nullptr && T >= 1 && T <= max_t_) {
         const OnDevice on_device(device_);
-        if (cudaMemcpyAsync(own_R_, relay_src_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-            err = "mtp: relaying the window rows failed";
-            return false;
-        }
+        if (!relay_copy(relay_src_, T, own_R_, err)) return false;
     }
     return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
 }
@@ -204,14 +200,63 @@ int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
     return n;
 }
 
+bool MtpDrafter::relay_copy(const float* src, int64_t rows, float* dst, std::string& err) {
+    const size_t bytes = (size_t) rows * (size_t) (g_->hc * g_->n_embd) * sizeof(float);
+    const OnDevice on_device(device_);
+    cudaPointerAttributes local{};
+    const auto local_status = cudaPointerGetAttributes(&local, src);
+    if (local_status != cudaSuccess) (void) cudaGetLastError();
+    if (relay_dev_ >= 0 && relay_dev_ != device_ &&
+        !(local_status == cudaSuccess && local.type == cudaMemoryTypeDevice && local.device == device_)) {
+        bool remote = false;
+        {
+            const OnDevice on_src(relay_dev_);
+            cudaPointerAttributes attributes{};
+            remote = cudaPointerGetAttributes(&attributes, src) == cudaSuccess &&
+                     attributes.type == cudaMemoryTypeDevice;
+            (void) cudaGetLastError();
+        }
+        if (remote) {
+            int peer = 0;
+            if (cudaDeviceCanAccessPeer(&peer, device_, relay_dev_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                peer = 0;
+            }
+            if (peer) {
+                if (cudaMemcpyPeerAsync(dst, device_, src, relay_dev_, bytes, cs_) == cudaSuccess) return true;
+                err = "mtp: peer copy of the window rows failed";
+                return false;
+            }
+            // The previous upload may still be reading the reusable staging buffer.
+            if (relay_h_ == nullptr || cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "mtp: host staging is unavailable";
+                return false;
+            }
+            {
+                const OnDevice on_src(relay_dev_);
+                if (cudaMemcpy(relay_h_, src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "mtp: staging the rows on the host failed";
+                    return false;
+                }
+            }
+            if (cudaMemcpyAsync(dst, relay_h_, bytes, cudaMemcpyHostToDevice, cs_) == cudaSuccess) return true;
+            err = "mtp: uploading the staged rows failed";
+            return false;
+        }
+    }
+    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, cs_) != cudaSuccess) {
+        err = "mtp: relaying the rows failed";
+        return false;
+    }
+    return true;
+}
+
 bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, std::string& err) {
     *staged = R_rows;
     if (relay_ == nullptr) return true;
     if (n < 1 || n > kRelayRows) { err = "mtp: staging rows out of range"; return false; }
     const OnDevice on_device(device_);
-    if (cudaMemcpyAsync(relay_, R_rows, (size_t) n * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) {
+    if (!relay_copy(R_rows, n, relay_, err) || cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "mtp: staging the window rows failed";
         return false;
     }
@@ -221,14 +266,11 @@ bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, st
 
 bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                             std::string& err, float* probs, int* n_drafts) {
-    if (R_rows != window_R_) {
-        const OnDevice on_device(device_);
-        if (cudaMemcpyAsync((void*) window_R_, R_rows, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-            err = "mtp: staging the window rows failed";
-            return false;
-        }
+    if (T < 1 || T > max_t_) {
+        err = "mtp: draft arguments out of range";
+        return false;
     }
+    if (R_rows != window_R_ && !relay_copy(R_rows, T, const_cast<float*>(window_R_), err)) return false;
     return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
 }
 

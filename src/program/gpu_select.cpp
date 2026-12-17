@@ -208,7 +208,7 @@ std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
 }
 
 GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& share_text, const std::vector<GpuCard>& visible,
-                      bool known) {
+                      bool known, [[maybe_unused]] bool mixed_peer) {
     GpuChoice c;
     const int n = (int) visible.size();
     const std::string shown = spec.kind == GpuSpec::Kind::Unset ? "0" : spec.text;
@@ -286,7 +286,8 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         const std::string who = gpu_label(visible, c.cards[idx]);
         const bool ada = g.cc_major == 8 && g.cc_minor == 9;
 #ifdef BASALT_MIXED_CUDA
-        if (mode != GpuMode::Split && g.cc_major != visible[(size_t) c.cards.front()].cc_major)
+        if (mode != GpuMode::Split && !(mode == GpuMode::Peer && mixed_peer) &&
+            g.cc_major != visible[(size_t) c.cards.front()].cc_major)
             return refuse("mixed Volta and Blackwell cards require gpu-mode split");
 #endif
         if (mode == GpuMode::Peer) {

@@ -37,6 +37,7 @@ namespace basalt::core {
 
 constexpr char kModelMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'M', 'F'};
 constexpr uint32_t kModelVersion = 2;
+constexpr uint32_t kModelVersionWithParts = 3;
 constexpr uint64_t kSectionAlign = 2ull << 20;
 constexpr uint64_t kHeaderBytes = 64ull << 10;
 constexpr uint64_t kTensorAlign = 4096;
@@ -46,7 +47,9 @@ struct FileHeader {
     uint32_t version;        ///< kModelVersion
     uint32_t n_sections;
     uint64_t file_bytes;     ///< the whole file, for a truncation check
-    uint8_t reserved[40];
+    uint8_t part;            ///< v3 file index, zero in a standalone pack
+    uint8_t extra_parts;     ///< v3 count of additional files
+    uint8_t reserved[38];
 };
 static_assert(sizeof(FileHeader) == 64);
 
@@ -55,7 +58,8 @@ struct SectionEntry {
     uint64_t offset;         ///< from the start of the file, a multiple of kSectionAlign
     uint64_t bytes;
     uint8_t sha256[32];
-    uint8_t reserved[16];
+    uint8_t part;            ///< v3 file index for this section
+    uint8_t reserved[15];
 };
 static_assert(sizeof(SectionEntry) == 128);
 

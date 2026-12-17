@@ -111,6 +111,9 @@ public:
     uint64_t bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const;
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
+    /// Where the window rows live when a layer split puts the last stage on another card: set before `bind`, whose
+    /// pointer query cannot see a card on the dual-CUDA build's second driver stack.
+    void set_relay_device(int d) { relay_dev_ = d; }
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
     /// the token at position cell+1).  Runs in batches of up to max_t rows.
@@ -321,11 +324,18 @@ private:
     float* rkeep_ = nullptr;    ///< a batch window's rows (kVerifyMaxT), kept while its slots draft one after another
     float* rstage_ = nullptr;   ///< draft_seq's copy of the rows
     // the window rows live on another GPU than the drafter (a layer split's last stage): `relay_src_` is where
-    // they are, `own_R_` takes the rows a round reads and `relay_` the blocks of a prompt's rows
+    // they are, `own_R_` takes the rows a round reads and `relay_` the blocks of a prompt's rows.  On the dual-CUDA
+    // build the other GPU may sit on the second driver stack, where a plain device-to-device copy faults: those
+    // rows travel through `relay_h_`, pinned and portable, copied D2H on the source's stack and H2D on this one.
     const float* relay_src_ = nullptr;
     float* own_R_ = nullptr;
     float* relay_ = nullptr;
+    float* relay_h_ = nullptr;   ///< pinned portable staging for the cross-stack relay (kRelayRows rows)
+    int relay_dev_ = -1;         ///< the device the window rows live on (-1: ask cudaPointerGetAttributes)
     static constexpr int kRelayRows = 256;
+    /// Rows from another GPU (or the prompt's host buffers) into a buffer on this card, through `relay_h_` when
+    /// the two cards share no driver stack, otherwise with the same direct copy as before.
+    bool relay_copy(const float* src, int64_t rows, float* dst, std::string& err);
     bool draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs,
                     int* n_drafts);   ///< `draft` with the rows already in the window buffer
     static constexpr int kPendRows = 32;

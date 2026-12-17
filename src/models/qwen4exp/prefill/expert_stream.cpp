@@ -33,36 +33,46 @@ const uint8_t* Prefill::Run::Chunk::Experts::Group::other_card(int32_t e) {
 // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
 bool Prefill::Run::Chunk::Experts::Group::start_staging() {
     stage_of.assign(order.size(), -1);
+    if (stream_all) return true;
+    // Plan the same ring order used by walk before uploading the MMQ pointer table.
+    // Predictions live outside the rolling STAGE slots and already have a copy event.
+    int next = 0;
+    bool needs_copy = false;
+    for (size_t j = 0; j < order.size(); ++j) {
+        const int32_t e = order[j];
+        if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+        if (ahead_n > 0 && m.ahead_layer[l & 1] == l && m.ahead_slot[l & 1][(size_t) e] >= 0) {
+            stage_of[j] = m.ahead_slot[l & 1][(size_t) e];
+            continue;
+        }
+        stage_of[j] = next;
+        next = (next + 1) % STAGE;
+        needs_copy = true;
+    }
+    if (!bind_group_weights()) return false;
+    if (!needs_copy) return true;
     // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
     job_of.assign(order.size(), -1);
-    if (!stream_all) {
-        std::vector<Stager::Job> js;
-        for (size_t j = 0; j < order.size(); ++j) {
-            const int32_t e = order[j];
-            if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-            if (other_card(e) != nullptr) continue;
-            if (m.src->pinned(l, e)) continue;
-            job_of[j] = (int) js.size();
-            const uint8_t* b = m.src->blob(l, e);
-            if (!b) { err = "prefill: expert source has no blob"; return false; }
-            js.push_back(make_job(*m.src, l, e, b, (size_t) lay.blob_bytes(l)));
-        }
-        m.stager->start(std::move(js));
+    std::vector<Stager::Job> js;
+    for (size_t j = 0; j < order.size(); ++j) {
+        const int32_t e = order[j];
+        if (stage_of[j] < 0 || stage_of[j] >= STAGE) continue;
+        if (other_card(e) != nullptr) continue;
+        if (m.src->pinned(l, e)) continue;
+        job_of[j] = (int) js.size();
+        const uint8_t* b = m.src->blob(l, e);
+        if (!b) { err = "prefill: expert source has no blob"; return false; }
+        js.push_back(make_job(*m.src, l, e, b, (size_t) lay.blob_bytes(l)));
     }
-    stager_done.st = stream_all ? nullptr : m.stager.get();
+    m.stager->start(std::move(js));
+    stager_done.st = m.stager.get();
     return true;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const int32_t e = order[j];
-    const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
-    if (resident) return true;
-    if (ahead_n > 0 && m.ahead_layer[l & 1] == l && m.ahead_slot[l & 1][(size_t) e] >= 0) {
-        stage_of[j] = m.ahead_slot[l & 1][(size_t) e];   // copied ahead of the routing
-        return true;
-    }
-    const int sl = stage_next;
-    stage_next = (stage_next + 1) % STAGE;
+    const int sl = stage_of[j];
+    if (sl < 0 || sl >= STAGE) return true;
     const auto th = Clock::now();
     const uint8_t* via = other_card(e);
     const bool pinned = via == nullptr && m.src->pinned(l, e);
@@ -88,7 +98,6 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     }
     cudaEventRecord(m.copied[sl], m.copy);
     m.stage_live[sl] = true;
-    stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);
     ++owner.stats_.experts_streamed;
     return true;
@@ -102,7 +111,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         // staged this far ahead, a slot is copied into again only after the group that read it
         const size_t lookahead = STAGE - MMQ_GROUP - 1;
         for (size_t j = 0; j < order.size(); ++j) {
-            while (staged < order.size() && staged <= j + lookahead) {
+            while (!job_of.empty() && staged < order.size() && staged <= j + lookahead) {
                 if (!stage_one(staged)) return false;
                 ++staged;
             }

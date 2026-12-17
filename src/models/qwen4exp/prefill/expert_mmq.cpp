@@ -45,30 +45,68 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
     // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
 }
 
+bool Prefill::Run::Chunk::Experts::Group::bind_group_weights() {
+    if (stream_all || !group_gather || fp4_l || order.empty() || !m.cache || !m.host_res)
+        return true;
+    const auto& f = lay.fmt[(size_t) l];
+    if (f.tail || mmq::read_past_bytes(mmq_gt, N) != 0 || mmq::read_past_bytes(mmq_ut, N) != 0 ||
+        (mmq_gt == mmq_ut && f.up_off != mmq_gb) ||
+        (f.up_off | f.down_off) % 16 != 0)
+        return true;
+    const size_t count = order.size();
+    const size_t bytes = 2 * count * sizeof(void*);
+    if (bytes > MMQ_GROUP * mmq_plan().gu_max) return true;
+    m.resident_weights.resize(2 * count);
+    for (size_t j = 0; j < count; ++j) {
+        const int32_t slot = m.host_res[(size_t) l * m.g->n_expert + order[j]];
+        const uint8_t* blob = slot >= 0 ? m.cache->device_slot(slot) : m.stage_dev[stage_of[j]];
+        if (!blob || (reinterpret_cast<uintptr_t>(blob) % 16) != 0) return true;
+        m.resident_weights[j] = blob;
+        m.resident_weights[count + j] = blob + f.up_off;
+    }
+    // This layer's routing sync has finished the previous upload. The gather buffer is free
+    // when gate and up read weights in place, so it can hold both pointer tables.
+    if (cudaMemcpyAsync(m.grp_gu, m.resident_weights.data(), bytes, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+        err = "prefill: uploading the expert pointers failed";
+        return false;
+    }
+    direct_weights = reinterpret_cast<const void* const*>(m.grp_gu);
+    return true;
+}
+
 void Prefill::Run::Chunk::Experts::Group::flush() {
     if (fp4_l) { fp4_flush(); return; }
     if (gg.n <= gg.first) return;
     const auto& f = lay.fmt[(size_t) l];
-    if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
+    if (stream_all && gg_nslots > 0) {   // the streamed copies land in order
         cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
     }
     float* sc = f.tail ? grp_scales(m.grp_d) : nullptr;
-    if (!mmq::gather_native_group(gg, f.up_off, mmq_gb, f.down_off, mmq_db, m.grp_gu, mmq_gub,
-                                  m.grp_d, mmq_db, m.cs, sc ? f.bytes - f.tail : 0, sc, mmq_ub)) {
+    // A directly addressed gate/up pair needs no gather. Keep the down matrix padded for a partial K tile.
+    const size_t gate_bytes = direct_weights ? 0 : mmq_gb;
+    const size_t up_bytes = direct_weights ? 0 : mmq_ub;
+    const size_t gu_stride = direct_weights ? 0 : mmq_gub;
+    if (!mmq::gather_native_group(gg, f.up_off, gate_bytes, f.down_off, mmq_db, m.grp_gu, gu_stride,
+                                  m.grp_d, mmq_db, m.cs, sc ? f.bytes - f.tail : 0, sc, up_bytes)) {
         for (int i = gg.first; i < gg.n; ++i) {   // not 16-byte aligned: one at a time
             const uint8_t* b = gg.blob[i];
-            mmq::gather_native(b, b + f.up_off, mmq_gb, b + f.down_off, mmq_db,
-                               m.grp_gu + i * mmq_gub, m.grp_d + i * mmq_db, m.cs,
-                               sc ? b + f.bytes - f.tail : nullptr, sc ? sc + 4 * i : nullptr, mmq_ub);
+            mmq::gather_native(b, b + f.up_off, gate_bytes, b + f.down_off, mmq_db,
+                               m.grp_gu + i * gu_stride, m.grp_d + i * mmq_db, m.cs,
+                               sc ? b + f.bytes - f.tail : nullptr, sc ? sc + 4 * i : nullptr, up_bytes);
         }
     }
+    // A direct gate/up product still reads the copy slots after the down gather.
+    if (!direct_weights) release_slots();
+    gg.first = gg.n;
+}
+
+void Prefill::Run::Chunk::Experts::Group::release_slots() {
     if (gg_nslots > 0) {
         const int rel = gg_slots[gg_nslots - 1];
         cudaEventRecord(m.used[rel], m.cs);
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
     }
     gg_nslots = 0;
-    gg.first = gg.n;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* blob_dev, int slot) {
@@ -99,18 +137,21 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     int64_t maxr = 0;
     for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
     // the zeroed tail after the group's last expert (see MMQ_TAIL)
-    cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
+    if (!direct_weights) cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
     cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
+    if (direct_weights) gu.w_ptrs = direct_weights + j0;
     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
     gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
     if (mmq_ut != mmq_gt) {   // gate rows and up rows of two types: a product each, into the two halves of GU
         gu.w_rows = FF;
         m.mmq_ctx->run(gu, m.cs);
         gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = m.GU + FF;
+        if (direct_weights) gu.w_ptrs = direct_weights + n + j0;
     }
     m.mmq_ctx->run(gu, m.cs);
+    if (direct_weights) release_slots();
     const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
                 scaled ? grp_scales(m.grp_d) : nullptr,

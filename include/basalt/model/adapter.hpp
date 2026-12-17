@@ -534,6 +534,8 @@ public:
     }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
+    /// The model's pooled arrays can allocate their full capacity when CUDA VMM is unavailable.
+    virtual bool uses_fixed_kv_pool() const { return false; }
     virtual TokenNames token_names() const = 0;
     /// The pre-tokenizer's name in the pack's tokenizer.json and its rule. `ignore_merges`: a piece that is itself a
     /// vocabulary entry is that token, not merged from its bytes (Hugging Face BPE's ignore_merges; llama.cpp ties it to

@@ -76,9 +76,10 @@ public:
     int max_slots() const override { return kMaxRows; }   // one row each of a batch window
     // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
     int pool_slots(const program::CommonOptions&) const override { return kMaxRows; }
+    bool uses_fixed_kv_pool() const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89; (Lapilli) peer by default
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true, true, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89; (Lapilli) peer by default
 
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {

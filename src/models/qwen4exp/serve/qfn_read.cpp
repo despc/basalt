@@ -97,6 +97,11 @@ int64_t QfnRead::cap_alone(QfnEngine& rt, int64_t tokens) {
         return v != nullptr ? (int64_t) std::atoll(v) : (int64_t) 15500;
     }();
     int64_t cap = rt.read_cap();
+    // A short split prompt can overlap two stages instead of traversing the whole chain as one chunk.
+    const double short_chunk = basalt::core::exp_flag("split_prefill_short_chunk", 0.0);
+    if (rt.multi_gpu && short_chunk >= 256 && short_chunk < cap && tokens > short_chunk && tokens <= cap) {
+        cap = (int64_t) short_chunk;
+    }
     const int64_t peer_rows = rt.sp.peer_routed_rows_max();
     if (peer_rows > 0 && tokens > peer_rows && tokens < routed_until) cap = std::min(cap, peer_rows);
     return cap;

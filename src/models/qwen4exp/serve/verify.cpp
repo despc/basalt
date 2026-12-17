@@ -169,6 +169,9 @@ int QfnEngine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
+    // the window rows' card is the last stage's: the drafter relays them from there (across the driver stacks
+    // of the dual-CUDA build, where its own pointer query sees nothing)
+    if (mtp_on && multi_gpu && !split_same && n_stages > 1) mtp.set_relay_device(stages.back()->dev);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(&native_head, n_vocab, err))) {

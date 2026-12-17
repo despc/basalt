@@ -310,10 +310,15 @@ bool ModelFile::open(const std::string& path, std::string& err) {
         err = path + ": not a .basalt model file (bad magic)";
         return false;
     }
-    if (h.version != kModelVersion) {
-        err = path + ": .basalt version " + std::to_string(h.version) + ", this build reads version " +
-              std::to_string(kModelVersion) +
+    if (h.version != kModelVersion && h.version != kModelVersionWithParts) {
+        err = path + ": .basalt version " + std::to_string(h.version) + ", this build reads single-file versions " +
+              std::to_string(kModelVersion) + " and " + std::to_string(kModelVersionWithParts) +
               (h.version < kModelVersion ? "; upgrade it with tools/migrations/basalt_v1_to_v2.py" : "");
+        return false;
+    }
+    const bool has_part_fields = h.version == kModelVersionWithParts;
+    if (has_part_fields && (h.part != 0 || h.extra_parts != 0)) {
+        err = path + ": this build only reads standalone .basalt files";
         return false;
     }
     if (h.n_sections > kMaxSections) { err = path + ": the section table is too long"; return false; }
@@ -325,6 +330,10 @@ bool ModelFile::open(const std::string& path, std::string& err) {
     for (uint32_t i = 0; i < h.n_sections; ++i) {
         SectionEntry e;
         std::memcpy(&e, head.data() + sizeof(FileHeader) + (size_t) i * sizeof(SectionEntry), sizeof e);
+        if (has_part_fields && e.part != 0) {
+            err = path + ": a section refers to another .basalt file";
+            return false;
+        }
         Section s;
         s.name.assign(e.name, strnlen(e.name, sizeof e.name));
         s.offset = e.offset;

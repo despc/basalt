@@ -6,7 +6,7 @@
     w.add_chunks("dense", chunk_iterator)             # streamed
     w.close()
 
-    m = ModelFile(path)                               # version 2 only; versions=(1,) for the migration's input
+    m = ModelFile(path)                               # standalone v2 or v3; versions=(1,) for migration input
     m.names(); m.section("meta") -> (offset, bytes); m.read("meta") -> bytes; m.verify("dense") -> bool
 
     append_section(path, "name", "/path/source", new_meta, undo_dir)   # no other section moves or changes
@@ -275,22 +275,28 @@ def undo_append(path: str, undo_dir: str) -> None:
 
 
 class ModelFile:
-    def __init__(self, path: str, versions: tuple[int, ...] = (VERSION,)):
+    def __init__(self, path: str, versions: tuple[int, ...] = (VERSION, 3)):
         self.path = path
         with open(path, "rb") as f:
             head = f.read(HEADER_BYTES)
-        magic, version, n, file_bytes, _ = HEADER.unpack_from(head, 0)
+        magic, version, n, file_bytes, reserved = HEADER.unpack_from(head, 0)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .basalt model file")
         if version not in versions:
             hint = f"; upgrade it with {MIGRATION}" if version < VERSION else ""
-            raise ValueError(f"{path}: .basalt version {version}, this build reads version {VERSION}{hint}")
+            raise ValueError(f"{path}: .basalt version {version}, accepted versions: {', '.join(map(str, versions))}{hint}")
+        if version == 3 and any(reserved[:2]):
+            raise ValueError(f"{path}: this build only reads standalone .basalt files")
+        if n > MAX_SECTIONS or HEADER.size + n * ENTRY.size > len(head):
+            raise ValueError(f"{path}: invalid section table")
         self.version = version
         if os.path.getsize(path) < file_bytes:
             raise ValueError(f"{path}: truncated ({os.path.getsize(path)} of {file_bytes} bytes)")
         self.sections: dict[str, tuple[int, int, bytes]] = {}
         for i in range(n):
-            name, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+            name, off, size, digest, reserved = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+            if version == 3 and reserved[0] != 0:
+                raise ValueError(f"{path}: a section refers to another .basalt file")
             self.sections[name.rstrip(b"\0").decode()] = (off, size, digest)
 
     def names(self) -> list[str]:

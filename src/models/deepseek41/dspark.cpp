@@ -10,6 +10,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -61,7 +62,7 @@ std::string gguf_problem(const GgufFile& g) {
                              "blk.0.attn_output_b.weight", "blk.0.ffn_gate_shexp.weight"}) {
         const TensorInfo* t = g.find(name);
         if (!t) return std::string("no tensor ") + name;
-        if (!kernels::native_mmvq_supported((int) t->type)) return std::string(name) + " has a type no decode kernel reads";
+        if (t->type != GGML_TYPE_MXFP8 && !kernels::native_mmvq_supported((int) t->type)) return std::string(name) + " has a type no decode kernel reads";
     }
     return {};
 }
@@ -233,9 +234,10 @@ struct DsparkDrafter::Impl {
         const int file = reads->file(section.path);
         int dev = 0;
         cudaGetDevice(&dev);
-        const auto queue = [&](uint64_t at, size_t bytes, void* dst) {   // file bytes `at` of the section's data to `dst`
+        const auto queue = [&](uint64_t at, size_t bytes, void* dst, core::Conv conv = core::Conv::Copy) {   // file bytes `at` of the section's data to `dst`
             core::LoadItem it;
             it.file = file;
+            it.conv = conv;
             it.off = section.offset + g->data_start() + at;
             it.bytes = bytes;
             it.dev = dst;
@@ -262,6 +264,14 @@ struct DsparkDrafter::Impl {
         auto wt = [&](const std::string& n, W& w) {
             const TensorInfo* t = find(n);
             if (!t) return false;
+            if (t->type == GGML_TYPE_MXFP8) {
+                const auto conv = core::Conv::Mxfp8ToQ8_0;
+                const size_t bytes = bytes_of(*t);
+                if (!bytes || bytes % 132 || !alloc(&w.p, core::conv_out_bytes(conv, bytes))) return false;
+                w.type = GGML_TYPE_Q8_0;
+                queue(t->offset, bytes, w.p, conv);
+                return true;
+            }
             w.type = (int) t->type;
             return upload_t(*t, bytes_of(*t), &w.p, t->type == kMxfp4 ? kMxfp4Pad : 0);
         };

@@ -80,12 +80,17 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     relay_src_ = nullptr;
     if (window_R != nullptr) {
         cudaPointerAttributes pa{};
-        if (cudaPointerGetAttributes(&pa, window_R) == cudaSuccess && pa.type == cudaMemoryTypeDevice &&
-            pa.device != device_) {
+        // the caller's word first: on the dual-CUDA build the query below cannot see a card on the second stack
+        const bool other_card = relay_dev_ >= 0 ? relay_dev_ != device_
+                              : cudaPointerGetAttributes(&pa, window_R) == cudaSuccess &&
+                                pa.type == cudaMemoryTypeDevice && pa.device != device_;
+        if (other_card) {
+            if (relay_dev_ < 0) relay_dev_ = pa.device;
             const size_t row = (size_t) (g_->hc * g_->n_embd) * sizeof(float);
             if (own_R_ == nullptr &&
                 (cudaMalloc((void**) &own_R_, (size_t) max_t_ * row) != cudaSuccess ||
-                 cudaMalloc((void**) &relay_, (size_t) kRelayRows * row) != cudaSuccess)) {
+                 cudaMalloc((void**) &relay_, (size_t) kRelayRows * row) != cudaSuccess ||
+                 cudaHostAlloc((void**) &relay_h_, (size_t) kRelayRows * row, cudaHostAllocPortable) != cudaSuccess)) {
                 err = "mtp: the row relay does not fit";
                 return false;
             }

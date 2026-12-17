@@ -1,5 +1,6 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
+#include "basalt/ggml/ggml.h"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -63,6 +64,16 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
                 std::memcpy(out + i * 4, &v, 4);
             }
             break;
+        case Conv::Mxfp8ToQ8_0: {
+            const auto unpack = ggml_get_type_traits(GGML_TYPE_MXFP8)->to_float;
+            const auto pack = ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref;
+            float values[128];
+            for (uint64_t b = 0; b < n / 132; ++b) {
+                unpack(src + b * 132, values, 128);
+                pack(values, out + b * 136, 128);
+            }
+            break;
+        }
         case Conv::Bf16ToQ8_0: {
             uint16_t h[32];
             for (uint64_t b = 0; b < n / 64; ++b) {
@@ -88,6 +99,7 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::ToF16: return 4;
         case Conv::WidenF16:
         case Conv::Bf16ToF32: return 2;
+        case Conv::Mxfp8ToQ8_0: return 132;
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
         default: return 1;
@@ -102,6 +114,7 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::ToF16: return in / 2;
         case Conv::WidenF16:
         case Conv::Bf16ToF32: return in * 2;
+        case Conv::Mxfp8ToQ8_0: return in / 132 * 136;
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
         default: return in;
@@ -520,7 +533,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
+        const uint64_t unit = conv_unit(items[i].conv);
+        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : (kChunk / 4 / unit) * unit;
         const bool from_file = items[i].from == nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;

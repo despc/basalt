@@ -199,15 +199,24 @@ cudaError_t cudaDriverGetVersion(int *driverVersion) {
 }
 
 cudaError_t cudaEventCreate(cudaEvent_t *event) {
-    FORWARD(cudaEventCreate, event);
+    const auto result = active<decltype(&cudaEventCreate)>("cudaEventCreate")(event);
+    if (result == cudaSuccess) track_event(*event);
+    return result;
 }
 
 cudaError_t cudaEventCreateWithFlags(cudaEvent_t *event, unsigned int flags) {
-    FORWARD(cudaEventCreateWithFlags, event, flags);
+    const auto result = active<decltype(&cudaEventCreateWithFlags)>("cudaEventCreateWithFlags")(event, flags);
+    if (result == cudaSuccess) track_event(*event);
+    return result;
 }
 
 cudaError_t cudaEventDestroy(cudaEvent_t event) {
-    FORWARD(cudaEventDestroy, event);
+    const int owner = event_stack(event);
+    auto& state = events();
+    const std::lock_guard lock(state.mutex);
+    const auto result = find<decltype(&cudaEventDestroy)>(owner, "cudaEventDestroy")(event);
+    if (result == cudaSuccess) state.owners.erase(event);
+    return result;
 }
 
 cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) {
@@ -215,7 +224,7 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) 
 }
 
 cudaError_t cudaEventQuery(cudaEvent_t event) {
-    FORWARD(cudaEventQuery, event);
+    return find<decltype(&cudaEventQuery)>(event_stack(event), "cudaEventQuery")(event);
 }
 
 cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
@@ -223,7 +232,7 @@ cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
 }
 
 cudaError_t cudaEventSynchronize(cudaEvent_t event) {
-    FORWARD(cudaEventSynchronize, event);
+    return find<decltype(&cudaEventSynchronize)>(event_stack(event), "cudaEventSynchronize")(event);
 }
 
 cudaError_t cudaFree(void *devPtr) {
@@ -473,7 +482,17 @@ cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
 }
 
 cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags) {
-    FORWARD(cudaStreamWaitEvent, stream, event, flags);
+    const int owner = event_stack(event);
+    if (owner == current_stack)
+        return active<decltype(&cudaStreamWaitEvent)>("cudaStreamWaitEvent")(stream, event, flags);
+    if (flags != 0) return cudaErrorInvalidValue;
+    // The other driver's event cannot enter this stream. Finish the source work
+    // on the host before the caller queues the dependent transfer.
+    cudaStreamCaptureStatus capture{};
+    const auto result = cudaStreamIsCapturing(stream, &capture);
+    if (result != cudaSuccess) return result;
+    if (capture != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
+    return find<decltype(&cudaEventSynchronize)>(owner, "cudaEventSynchronize")(event);
 }
 
 cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream, unsigned int flags) {

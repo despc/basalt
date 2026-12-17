@@ -6,6 +6,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -124,6 +125,23 @@ int main() {
         check(!bad.open(v1, e2) && e2.find("version 1") != std::string::npos &&
                   e2.find("tools/migrations/basalt_v1_to_v2.py") != std::string::npos,
               "a version 1 file is refused with the migration's name: " + e2);
+    }
+
+    {
+        const std::string v3 = write_model(d.path / "v3.basalt", {{"gguf", gg}}, false, kModelVersionWithParts);
+        ModelFile current;
+        check(current.open(v3, err) && current.read("gguf", raw, err) && raw.size() == gg.size(),
+              "a standalone v3 file uses the usual section offsets: " + err);
+        auto set_byte = [&](std::streamoff at, char value) {
+            std::fstream f(v3, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(at);
+            f.put(value);
+        };
+        set_byte(offsetof(FileHeader, extra_parts), 1);
+        check(!current.open(v3, err) && err.find("standalone") != std::string::npos, "reject a multipart header");
+        set_byte(offsetof(FileHeader, extra_parts), 0);
+        set_byte(sizeof(FileHeader) + offsetof(SectionEntry, part), 1);
+        check(!current.open(v3, err) && err.find("another .basalt") != std::string::npos, "reject an external section");
     }
 
     std::printf("2. meta and the GGUF view\n");

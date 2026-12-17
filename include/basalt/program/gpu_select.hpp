@@ -68,7 +68,7 @@ struct GpuChoice {
 /// when the visible cards could not be listed (no management library and no CUDA_VISIBLE_DEVICES): numbers are then taken
 /// as given and `all` is an error.
 GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& share_text, const std::vector<GpuCard>& visible,
-                      bool known = true);
+                      bool known = true, bool mixed_peer = false);
 
 /// What a model runs: the most cards each mode takes, 0 = the model does not run it.
 /// (Lapilli, as v0.7's multi-GPU plan compared them) two cards alike: peak memory bandwidth and memory within 10 % of each
@@ -79,6 +79,7 @@ struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
     bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
     bool peer_default = false;      ///< (Lapilli) its peer cards hold its experts: two or more cards without gpu-mode run peer
+    bool mixed_peer = false;        ///< peer transfers use host buffers across separate CUDA drivers
 };
 
 /// (Lapilli, as v0.7, whose two V100s held such a model's experts on the second card) The mode `named` cards take when

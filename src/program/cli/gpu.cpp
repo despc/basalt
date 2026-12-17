@@ -46,8 +46,9 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                            " (its experts on the cards after the main one, as Lapilli v0.7); gpu-mode sets it";
         mode = picked;
     }
-    bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
-    if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
+    const auto modes = adapter ? adapter->gpu_modes() : bp::GpuModes{};
+    bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known, modes.mixed_peer);
+    if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, modes, visible);
     if (choice.error.empty() && !default_note.empty()) choice.notes.push_back(default_note);
     if (o.gpu_plan) {
         std::string lossy;
@@ -70,7 +71,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     // Without it on the main card (a V100 under Windows) the pool would be held whole at once and counted again, so the
     // start runs as --kv-pool off, as Lapilli v0.11's sessions ran: each slot holds its whole context (a model whose caches
     // always sit in its pool holds them whole), and one slot serves unless --max-running asks for more.
-    if (!basalt::core::vmm::supported()) {
+    if (!basalt::core::vmm::supported() && !(adapter && adapter->uses_fixed_kv_pool())) {
         if (o.kv_pool || (o.max_running <= 0 && o.batch > 1))
             basalt::log::info("basalt", "no virtual memory management on this card: each slot holds its whole context (--kv-pool off)%s",
                               o.max_running <= 0 && o.batch > 1 ? ", one slot (--max-running sets more)" : "");

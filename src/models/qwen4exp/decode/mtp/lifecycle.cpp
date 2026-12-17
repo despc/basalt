@@ -19,6 +19,7 @@ MtpDrafter::~MtpDrafter() {
     if (rkeep_) cudaFree(rkeep_);
     if (own_R_) cudaFree(own_R_);
     if (relay_) cudaFree(relay_);
+    if (relay_h_) cudaFreeHost(relay_h_);
     for (float* r : pend_R_) if (r) cudaFree(r);
     for (auto& row : round_exec_)
         for (auto& e : row) if (e) cudaGraphExecDestroy(e);
