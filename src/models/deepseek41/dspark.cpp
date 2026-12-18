@@ -82,6 +82,13 @@ struct Stage {
     int n_exp = kExperts;       ///< routed experts kept, the router's choices
 };
 
+// A non-sticky CUDA error left unchecked by earlier work on this thread (cudaGetLastError is per host thread, not per
+// device) would surface in the drafter's first launch check: report and clear it so the drafter's own launches are judged alone.
+void clear_stale_error(const char* where) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) basalt::log::warn("basalt deepseek41", "dspark %s: cleared a stale CUDA error: %s", where, cudaGetErrorString(e));
+}
+
 }  // namespace
 
 struct DsparkDrafter::Impl {
@@ -671,6 +678,7 @@ bool DsparkDrafter::inject(int w, int64_t pos0, int n_rows, const float* feature
     core::OnDevice g(p_->device);
     Impl& d = *p_;
     std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
+    clear_stale_error("inject");
     try {
         const size_t ff = (size_t) feature_floats();
         for (int r = 0; r < n_rows; r += kInjectRows) {
@@ -702,6 +710,7 @@ bool DsparkDrafter::stage(int w, int64_t pos0, int n_rows, const float* features
         err = "dspark stage: cannot order the staging";
         return false;
     }
+    clear_stale_error("stage");
     uint16_t* const rows[kStages] = {d.staged, d.staged + (size_t) kInjectRows * kLatent, d.staged + (size_t) 2 * kInjectRows * kLatent};
     try {
         dspark_fill_positions(d.s_pos, pos0, n_rows, d.stage_st);
@@ -729,6 +738,7 @@ bool DsparkDrafter::commit(int w, int64_t pos0, int n_rows, std::string& err) {
     d.staged_w = -1;
     if (n_rows < 1) return true;
     std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
+    clear_stale_error("commit");
     try {
         d.bind(w);
         dspark_commit_rows(d.staged, kInjectRows, d.stage[0].ring, d.stage[1].ring, d.stage[2].ring, kWindowSlots, pos0, n_rows, d.st);
@@ -762,6 +772,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
             return false;
         }
     }
+    clear_stale_error("draft");
     try {
         // the block's host inputs: the anchor's embedding (the block copies it into the four hyper-connection streams),
         // then the index arrays (the last block, which read them, has ended; an inject before this block may still run)
