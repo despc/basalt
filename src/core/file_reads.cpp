@@ -98,7 +98,7 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     return ok;
 }
 
-// Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
+// Read aligned pieces straight into their final slots. Stage partial pages and misaligned destinations.
 // A piece the unbuffered read fails goes through the file cache.
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     pieces_.clear();
@@ -117,10 +117,14 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     int piece_of[kDepth] = {};
     bool active[kDepth] = {};
     std::string err;
+    const auto target = [&](const Piece& p, int buf) {
+        if (p.copy == p.length && reinterpret_cast<uintptr_t>(p.dst) % kAlign == 0) return p.dst;
+        return stage_ + (size_t) buf * kStage;
+    };
     const auto submit = [&](int buf) {
         while (next < pieces_.size()) {
             const size_t i = next++;
-            if (direct_.submit(pieces_[i].at, stage_ + (size_t) buf * kStage, pieces_[i].length, (uint64_t) buf, err)) {
+            if (direct_.submit(pieces_[i].at, target(pieces_[i], buf), pieces_[i].length, (uint64_t) buf, err)) {
                 piece_of[buf] = (int) i;
                 active[buf] = true;
                 ++in_flight;
@@ -152,8 +156,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const Piece& p = pieces_[(size_t) piece_of[buf]];
             active[buf] = false;
             --in_flight;
-            if (done[c].ok && done[c].bytes >= p.skip + p.copy) std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
-            else by_cache(p);
+            if (!done[c].ok || done[c].bytes < p.skip + p.copy) by_cache(p);
+            else if (const auto* src = target(p, buf); src != p.dst) std::memcpy(p.dst, src + p.skip, p.copy);
             submit(buf);
         }
     }

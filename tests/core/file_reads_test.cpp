@@ -56,7 +56,22 @@ int main() {
         CHECK(!reads.busy());
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
     }
+    // Mixed direct and staged pieces, including a half-page offset and guard bytes on both sides.
+    constexpr size_t align = basalt::platform::DirectFile::alignment();
+    constexpr size_t bytes = (2u << 20) + align / 2;
+    std::vector<uint8_t> buf(bytes + 3 * align, 0x5a);
+    auto* dst = buf.data() + align - reinterpret_cast<uintptr_t>(buf.data()) % align;
+    for (size_t off : {size_t(0), align / 2}) {
+        auto* out = dst + off;
+        std::memset(out - 1, 0x5a, bytes + 2);
+        reads.start({{off, bytes, out}});
+        CHECK(reads.wait(err));
+        CHECK(std::memcmp(out, data.data() + off, bytes) == 0);
+        CHECK(out[-1] == 0x5a && out[bytes] == 0x5a);
+    }
     // a blob past the end of the file fails the batch, and the next batch works again
+    reads.start({{kBytes / align * align, align, dst}});
+    CHECK(!reads.wait(err));
     std::vector<uint8_t> past(100);
     reads.start({{kBytes - 50, 100, past.data()}});
     CHECK(!reads.wait(err));
