@@ -224,7 +224,7 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t start, cudaEvent_t end) 
 }
 
 cudaError_t cudaEventQuery(cudaEvent_t event) {
-    return find<decltype(&cudaEventQuery)>(event_stack(event), "cudaEventQuery")(event);
+    return cached<&cudaEventQuery>(event_stack(event), "cudaEventQuery")(event);
 }
 
 cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
@@ -232,7 +232,7 @@ cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
 }
 
 cudaError_t cudaEventSynchronize(cudaEvent_t event) {
-    return find<decltype(&cudaEventSynchronize)>(event_stack(event), "cudaEventSynchronize")(event);
+    return cached<&cudaEventSynchronize>(event_stack(event), "cudaEventSynchronize")(event);
 }
 
 cudaError_t cudaFree(void *devPtr) {
@@ -484,7 +484,7 @@ cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
 cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags) {
     const int owner = event_stack(event);
     if (owner == current_stack)
-        return active<decltype(&cudaStreamWaitEvent)>("cudaStreamWaitEvent")(stream, event, flags);
+        return cached<&cudaStreamWaitEvent>(current_stack, "cudaStreamWaitEvent")(stream, event, flags);
     if (flags != 0) return cudaErrorInvalidValue;
     // The other driver's event cannot enter this stream. Finish the source work
     // on the host before the caller queues the dependent transfer.
@@ -492,7 +492,7 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned
     const auto result = cudaStreamIsCapturing(stream, &capture);
     if (result != cudaSuccess) return result;
     if (capture != cudaStreamCaptureStatusNone) return cudaErrorStreamCaptureUnsupported;
-    return find<decltype(&cudaEventSynchronize)>(owner, "cudaEventSynchronize")(event);
+    return cached<&cudaEventSynchronize>(owner, "cudaEventSynchronize")(event);
 }
 
 cudaError_t cudaEventRecordWithFlags(cudaEvent_t event, cudaStream_t stream, unsigned int flags) {

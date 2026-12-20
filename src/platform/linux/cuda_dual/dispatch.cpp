@@ -54,6 +54,18 @@ Function find(int index, const char* name) {
     return function;
 }
 
+// Key by API, not signature: several CUDA entry points have identical types.
+// Resolve each stack on first use, including when a worker switches drivers.
+template <auto Api>
+auto cached(int index, const char* name) {
+    if (index == 0) {
+        static const auto fn = find<decltype(Api)>(0, name);
+        return fn;
+    }
+    static const auto fn = find<decltype(Api)>(1, name);
+    return fn;
+}
+
 // Keep the legacy Volta-first order unless the launcher selects RTX for dense work.
 // Device ordinals must round-trip on both stacks, including on new worker threads.
 int first_stack() {
@@ -139,14 +151,14 @@ cudaError_t cudaGetDeviceCount(int* out) {
 }
 
 cudaError_t cudaGetDevice(int* out) {
-    auto result = active<decltype(&cudaGetDevice)>("cudaGetDevice")(out);
+    auto result = cached<&cudaGetDevice>(current_stack, "cudaGetDevice")(out);
     if (result == cudaSuccess && current_stack != first_stack()) *out += first_count();
     return result;
 }
 
 cudaError_t cudaSetDevice(int ordinal) {
     const auto card = device(ordinal);
-    auto result = find<decltype(&cudaSetDevice)>(card.stack, "cudaSetDevice")(card.ordinal);
+    auto result = cached<&cudaSetDevice>(card.stack, "cudaSetDevice")(card.ordinal);
     if (result == cudaSuccess) current_stack = card.stack;
     return result;
 }
@@ -352,11 +364,11 @@ void __cudaRegisterVar(void** handle, char* host, char* device_addr, const char*
 }
 
 unsigned int __cudaPushCallConfiguration(dim3 grid, dim3 block, size_t shared, void* stream) {
-    return active<decltype(&__cudaPushCallConfiguration)>("__cudaPushCallConfiguration")(grid, block, shared, stream);
+    return cached<&__cudaPushCallConfiguration>(current_stack, "__cudaPushCallConfiguration")(grid, block, shared, stream);
 }
 
 cudaError_t __cudaPopCallConfiguration(dim3* grid, dim3* block, size_t* shared, void* stream) {
-    return active<decltype(&__cudaPopCallConfiguration)>("__cudaPopCallConfiguration")(grid, block, shared, stream);
+    return cached<&__cudaPopCallConfiguration>(current_stack, "__cudaPopCallConfiguration")(grid, block, shared, stream);
 }
 
 #include "forward.inc"
