@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/mnt/data/models/DeepSeek-V4.1-Flash-1214-Basalt/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt",
+      "alias": "deepseek-1214",
+      "gpu": "0,1,2,3",
+      "gpu-mode": "peer",
+      "kv": "fp8",
+      "ple-io": "direct",
+      "max-context": 262144,
+      "max-running": 1,
+      "spec": 6,
+      "diag-drafter-gpu": 1,
+      "resident-budget-gib": 44,
+      "ram-reserve-mib": 512,
+      "conversation-cache-mib": 1536,
+      "conversation-cache-slots": 16,
+      "conversation-cache-min-free-mib": 1536,
+      "conversation-cache-disk-mib": 16384,
+      "conversation-cache-dir": "/mnt/data/basalt/conv-cache",
+      "draft-experts": 128,
+      "stall-seconds": 600,
+      "expert-profile": "data/profiles/deepseek41-40x384-1214-mixed.prof",
+      "expert-cache": 720
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}
