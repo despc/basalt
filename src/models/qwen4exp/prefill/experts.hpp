@@ -109,9 +109,11 @@ struct Prefill::Run::Chunk::Experts {
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
-    bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+    std::vector<PeerShare*> pending_peers;
+    bool join_peers(std::string& error);
     // the peer summed its rows (Dm rows [peer_sum_row0, + peer_sum_rows) unwritten, its sums in bo)
     bool peer_sum = false;
+    bool peer0_ran = false;
     int64_t peer_sum_row0 = 0, peer_sum_rows = 0;
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
     // reads on_cpu, so the future (which waits for the thread) is declared after it
@@ -210,7 +212,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::fp4_l)& fp4_l = experts.fp4_l;
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
-    decltype(Experts::peer_now)& peer_now = experts.peer_now;
+    bool run_peer(PeerPrefill& p, const std::vector<int32_t>& ids);
     decltype(Experts::on_cpu)& on_cpu = experts.on_cpu;
     decltype(Experts::cpu_ms)& cpu_ms = experts.cpu_ms;
     decltype(Experts::cpu_fut)& cpu_fut = experts.cpu_fut;
@@ -227,7 +229,8 @@ struct Prefill::Run::Chunk::Experts::Group {
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;
     int64_t rows_local = T * K, rows_peer = 0;
-    std::vector<int32_t> order, order_peer;
+    std::vector<int32_t> order;
+    std::vector<std::vector<int32_t>> peer_orders;
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
     const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
     const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;

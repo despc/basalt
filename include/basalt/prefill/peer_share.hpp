@@ -40,6 +40,8 @@ public:
         bool sums16 = false;
         /// With `combine`, a launch's rows summed in one kernel (CSR by token) instead of one per expert
         bool acc_fused = false;
+        /// With `combine`, accumulate into `dst` during `join()` rather than overwriting `dst` on `s_rows`
+        bool combine_add = false;
     };
     /// Device bytes on the second card, and pinned host bytes, `open` takes.
     static uint64_t peer_bytes(const Dims& d);
@@ -107,6 +109,8 @@ public:
     /// the routing: quantized for `gu_type` into the mapped host buffer and copied to the second card as soon as they are.
     /// `run` then takes them as they are (the same bytes) when its x, n_tokens and type match. False: not sent.
     bool send_activations(int gu_type, const float* x, int n_tokens, void* main_stream);
+    /// Prefetches shared quantized activations produced by another PeerShare into this peer's `act_dev`.
+    bool receive_activations(int gu_type, const float* x, const void* ext_hxq, void* ext_ev_xq, int n_tokens);
     /// Mapped host buffer holding this share's quantized activations, and the main-device event recorded when they are ready.
     const void* host_activations() const;
     void* activations_event() const;

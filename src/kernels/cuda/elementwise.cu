@@ -395,6 +395,35 @@ void rows_to_f16_scaled(const float* acc, uint16_t* out, float* scale, int64_t r
     check_launch("rows_to_f16_scaled");
 }
 
+__global__ void rows_add_from_f16_scaled_mapped_kernel(float4* __restrict__ dst, const volatile uint4* src, const volatile float* scale,
+                                                       int64_t width8) {
+    const int64_t r = blockIdx.x;
+    __shared__ float s_sh;
+    if (threadIdx.x == 0) s_sh = scale[r];
+    __syncthreads();
+    const float s = s_sh;
+    for (int64_t c = threadIdx.x; c < width8; c += blockDim.x) {
+        const uint4 v = const_cast<const uint4*>(src)[r * width8 + c];
+        const int64_t idx = (r * width8 + c) * 2;
+        float4 lo = dst[idx], hi = dst[idx + 1];
+        lo.x += f32_from_f16((uint16_t) (v.x & 0xFFFFu)) * s;
+        lo.y += f32_from_f16((uint16_t) (v.x >> 16)) * s;
+        lo.z += f32_from_f16((uint16_t) (v.y & 0xFFFFu)) * s;
+        lo.w += f32_from_f16((uint16_t) (v.y >> 16)) * s;
+        hi.x += f32_from_f16((uint16_t) (v.z & 0xFFFFu)) * s;
+        hi.y += f32_from_f16((uint16_t) (v.z >> 16)) * s;
+        hi.z += f32_from_f16((uint16_t) (v.w & 0xFFFFu)) * s;
+        hi.w += f32_from_f16((uint16_t) (v.w >> 16)) * s;
+        dst[idx] = lo;
+        dst[idx + 1] = hi;
+    }
+}
+
+__global__ void add_from_mapped_kernel(float* __restrict__ dst, const volatile float* src, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
 void rows_from_f16_scaled_mapped(float* dst, const void* src, const float* scale, int64_t rows, int64_t width, void* stream) {
     if (rows <= 0) return;
     if ((width & 7) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
@@ -404,6 +433,23 @@ void rows_from_f16_scaled_mapped(float* dst, const void* src, const float* scale
     rows_from_f16_scaled_mapped_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile uint4*) src, (const volatile float*) scale, width / 8);
     check_launch("rows_from_f16_scaled_mapped");
+}
+
+void rows_add_from_f16_scaled_mapped(float* dst, const void* src, const float* scale, int64_t rows, int64_t width, void* stream) {
+    if (rows <= 0) return;
+    if ((width & 7) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "rows_add_from_f16_scaled_mapped: width must be a multiple of 8 and both pointers 16-byte aligned");
+        std::exit(1);
+    }
+    rows_add_from_f16_scaled_mapped_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const volatile uint4*) src, (const volatile float*) scale, width / 8);
+    check_launch("rows_add_from_f16_scaled_mapped");
+}
+
+void add_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
+    if (n <= 0) return;
+    add_from_mapped_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(dst, (const volatile float*) src, n);
+    check_launch("add_from_mapped");
 }
 
 // See elementwise.hpp (one block a token, its rows in expert order, the same fmaf chain as accumulate_rows)

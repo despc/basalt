@@ -720,7 +720,8 @@ bool PeerExperts::finish(float* out, std::string& err) {
     return true;
 }
 
-bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
+bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err,
+                        const FileExpertSource* backing) {
     if (!evicting_.empty() || max_swaps <= 0) return true;
     // experts whose refill is still landing are not resident yet: they must not be picked again as candidates
     // (their slots belong to no resident expert, so no victim can collide with them)
@@ -740,6 +741,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const int32_t* r0 = res0 + l * n_expert_;
         const int32_t* r1 = res_.data() + l * n_expert_;
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
+            if (backing && !backing->has_resident(l, e)) continue;
             if (r1[e] >= 0) {
                 // A second copy serves no extra routes while another tier covers this expert.
                 if (!hold_[(size_t) (l * n_expert_ + e)]) vict.emplace_back(r0[e] >= 0 ? -1.0f : u[e], e);

@@ -64,7 +64,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // the peer's activations leave now, behind the routing's copy (which the host waits for below): they overlap that wait
     // and the grouping without delaying it (the same bytes PeerShare::run would send)
     if (ppc && ppc->share && !stream_all && use_mmq && pre_mmq && T < early_act_upmix_min())   // larger chunks send them after up_mix
-        ppc->share->send_activations(mmq_gt, m.mixed, (int) T, m.cs);
+        ppc->send_activations_all(mmq_gt, m.mixed, (int) T, m.cs);
     // CPU share (small chunks, experts with a host copy): the layer's activations go to the host on
     // their own stream while the routing is read
     if (!(cpu_late_on() ? cpu_mark() : cpu_download())) return false;   // cpu_late_on: copied later (cpu_download_late)
@@ -91,14 +91,92 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
     if (ppc && pre_mmq) {
         on_peer.assign((size_t) m.g->n_expert, 0);
+        peer_orders.resize(1 + ppc->more.size());
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) ||
-                !ppc->peer || !ppc->peer->has(l, e))
-                continue;
-            if (rows_peer + c > ppc->cap_rows) { continue; }
+            if (!c || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0)) continue;
+            const size_t owner_id = ppc->owner(l, e, T);
+            if (!owner_id) continue;
             on_peer[(size_t) e] = 1;
+            peer_orders[owner_id - 1].push_back(e);
             rows_peer += c;
+        }
+        // Fast-peer RAM offload + Volta prefill steal: use idle Blackwell peer (cc >= 10) for heavy pinned RAM
+        // experts and steal heavy pinned Volta experts so V100s and AVX-2 CPU are not the bottleneck.
+        const size_t fast_idx = ppc->fast_peer_idx();
+        if (fast_idx < peer_orders.size() && T <= ppc->at(fast_idx).T_max && m.src != nullptr) {
+            // 1) Steal heavy pinned experts from slower Volta peers onto fast Blackwell peer / main GPU.
+            static const int steal_pct = [] {
+                const char* e = std::getenv("BASALT_PREFILL_STEAL_PCT");
+                return (e && *e) ? std::atoi(e) : 65;
+            }();
+            if (steal_pct > 0 && T >= 512) {
+                const int64_t min_rows = std::max<int64_t>(16, T / 80);
+                for (size_t i = 0; i < peer_orders.size(); ++i) {
+                    if (i == fast_idx) continue;
+                    const int cc = ppc->at(i).cc_major;
+                    if (cc <= 0 || cc >= 10 || peer_orders[i].size() <= 1) continue;
+                    int64_t tot_r = 0;
+                    std::vector<int32_t> cand;
+                    for (int32_t e : peer_orders[i]) {
+                        tot_r += m.cnt[(size_t) e];
+                        if (m.cnt[(size_t) e] >= min_rows && m.src->pinned(l, e)) cand.push_back(e);
+                    }
+                    if (cand.empty()) continue;
+                    std::sort(cand.begin(), cand.end(), [&](int32_t a, int32_t b) {
+                        return m.cnt[(size_t) a] > m.cnt[(size_t) b];
+                    });
+                    const int64_t target = tot_r * steal_pct / 100;
+                    int64_t stolen = 0;
+                    std::vector<uint8_t> dropped((size_t) m.g->n_expert, 0);
+                    size_t toggle = 0;
+                    for (int32_t e : cand) {
+                        if (stolen >= target) break;
+                        const int64_t c = m.cnt[(size_t) e];
+                        dropped[(size_t) e] = 1;
+                        stolen += c;
+                        // 2:1 split between idle fast peer (0 extra return traffic via sums16) and main GPU
+                        if ((toggle++ % 3) != 2) {
+                            peer_orders[fast_idx].push_back(e);
+                        } else {
+                            on_peer[(size_t) e] = 0;
+                            rows_peer -= c;
+                        }
+                    }
+                    if (stolen > 0) {
+                        auto& v = peer_orders[i];
+                        v.erase(std::remove_if(v.begin(), v.end(), [&](int32_t e) { return dropped[(size_t) e] != 0; }),
+                                v.end());
+                    }
+                }
+            }
+            // 2) Offload heaviest uncovered pinned RAM experts to the fast Blackwell peer (uses its own PCIe link
+            //    and fixed-size sums16 return, reducing both AVX-2 CPU load and GPU0 streaming).
+            static const int ram_pct = [] {
+                const char* e = std::getenv("BASALT_PREFILL_FAST_RAM_PCT");
+                return (e && *e) ? std::atoi(e) : 75;
+            }();
+            if (ram_pct > 0 && T >= 16) {
+                std::vector<int32_t> ram;
+                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                    if (m.cnt[(size_t) e] == 0 || on_peer[(size_t) e]) continue;
+                    if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                    if (m.src->pinned(l, e)) ram.push_back(e);
+                }
+                if (!ram.empty()) {
+                    std::sort(ram.begin(), ram.end(), [&](int32_t a, int32_t b) {
+                        return m.cnt[(size_t) a] > m.cnt[(size_t) b];
+                    });
+                    const size_t take = std::min(ram.size(), (ram.size() * (size_t) ram_pct + 99) / 100);
+                    for (size_t j = 0; j < take; ++j) {
+                        const int32_t e = ram[j];
+                        on_peer[(size_t) e] = 1;
+                        peer_orders[fast_idx].push_back(e);
+                        rows_peer += m.cnt[(size_t) e];
+                    }
+                }
+            }
+            std::sort(peer_orders[fast_idx].begin(), peer_orders[fast_idx].end());
         }
         rows_local = T * K - rows_peer;
     }
@@ -110,9 +188,9 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
                 m.off[(size_t) e] = r;
                 r += m.cnt[(size_t) e];
             }
-        // the peer's rows in order_peer's order: its groups need them contiguous
-        for (int32_t e = 0; e < m.g->n_expert && !on_peer.empty(); ++e)
-            if (on_peer[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
+        // Each peer writes a contiguous block in launch order before the CPU tail.
+        for (const auto& ids : peer_orders)
+            for (int32_t e : ids) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         for (int32_t e = 0; e < m.g->n_expert && !on_cpu.empty(); ++e)   // the CPU's block, last
             if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         m.off[(size_t) m.g->n_expert] = r;
@@ -135,8 +213,8 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     }
     // the experts, in id order: resident ones from VRAM, the others through the staging ring
     for (int32_t e = 0; e < m.g->n_expert; ++e)
-        if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
-            (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
+        if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
+            (on_peer.empty() || !on_peer[(size_t) e])) order.push_back(e);
     // CPU share: the pool runs the CPU's experts while this thread stages and runs the GPU's; their
     return true;
 }

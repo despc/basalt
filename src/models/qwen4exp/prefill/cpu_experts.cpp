@@ -95,7 +95,7 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download_late() {
             m.cpu_x_n = want;
         }
         cudaStreamWaitEvent(m.cpu_s, m.cpu_ev_in, 0);
-        if (peer_now && ppc != nullptr && ppc->share) ppc->share->wait_activations(m.cpu_s);
+        for (auto* share : experts.pending_peers) share->wait_activations(m.cpu_s);
         cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
         cudaEventRecord(m.cpu_ev_x, m.cpu_s);
     }
@@ -121,7 +121,10 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
                 cand.emplace_back(c, e);
         }
         std::sort(cand.begin(), cand.end());
-        const size_t take = std::min(cand.size(), (size_t) std::llround(m.cpu_share_now * (double) n_stream));
+        const double share = (ppc != nullptr && ppc->fast_peer_idx() < ppc->count())
+                                 ? std::min(m.cpu_share_now, 0.30)
+                                 : m.cpu_share_now;
+        const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) n_stream));
         if (take > 0) {
             on_cpu.assign((size_t) m.g->n_expert, 0);
             for (size_t i = 0; i < take; ++i) {

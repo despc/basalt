@@ -40,12 +40,50 @@ basalt::model::PeerSpec TierPeers::peer_spec() const {
 bool TierPeers::peer_place(const basalt::model::PeerPlacement& p, std::string& err) {
     int64_t held = in_.main->slots();
     const size_t n = p.held.size();
+    // On mixed Blackwell+Volta peer tiers, assign the hottest peer experts to fast Blackwell peers (cc >= 10) first
+    // so decode routes hit the fast peer far more often, then deal the remaining cooler experts evenly across Volta.
+    std::vector<int> fast_cc(n, 0);
+    bool has_fast = false, has_slow = false;
     for (size_t card = 1; card < n; ++card) {
-        std::vector<std::pair<int32_t, int32_t>> pick;
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, tier(card).device()) == cudaSuccess) {
+            fast_cc[card] = major;
+            if (major >= 10) has_fast = true;
+            else if (major > 0) has_slow = true;
+        } else {
+            cudaGetLastError();
+        }
+    }
+    std::vector<std::vector<std::pair<int32_t, int32_t>>> picks(n);
+    if (has_fast && has_slow) {
+        std::vector<int64_t> cap(n, 0);
+        for (size_t card = 1; card < n; ++card) cap[card] = p.held[card];
+        std::vector<size_t> fast_cards, slow_cards;
+        for (size_t card = 1; card < n; ++card)
+            (fast_cc[card] >= 10 ? fast_cards : slow_cards).push_back(card);
+        size_t fi = 0, si = 0;
+        for (size_t j = 0; j < outside_.size() && j < p.owner.size(); ++j) {
+            if (p.owner[j] <= 0) continue;
+            size_t chosen = 0;
+            for (size_t k = 0; k < fast_cards.size(); ++k) {
+                const size_t c = fast_cards[(fi + k) % fast_cards.size()];
+                if ((int64_t) picks[c].size() < cap[c]) { chosen = c; fi = (fi + k + 1) % fast_cards.size(); break; }
+            }
+            if (chosen == 0) {
+                for (size_t k = 0; k < slow_cards.size(); ++k) {
+                    const size_t c = slow_cards[(si + k) % slow_cards.size()];
+                    if ((int64_t) picks[c].size() < cap[c]) { chosen = c; si = (si + k + 1) % slow_cards.size(); break; }
+                }
+            }
+            if (chosen > 0) picks[chosen].push_back(outside_[j]);
+        }
+    } else {
         for (size_t j = 0; j < outside_.size() && j < p.owner.size(); ++j)
-            if (p.owner[j] == (int) card) pick.push_back(outside_[j]);
+            if (p.owner[j] > 0 && (size_t) p.owner[j] < n) picks[(size_t) p.owner[j]].push_back(outside_[j]);
+    }
+    for (size_t card = 1; card < n; ++card) {
         basalt::core::PeerExperts& t = tier(card);
-        if (!t.fill(pick, *in_.reads, err)) return false;
+        if (!t.fill(picks[card], *in_.reads, err)) return false;
         in_.after->push_back([&t](std::string& e) { return t.verify_fill(e); });
         held += t.resident();
         basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (read in the start's pass)", t.device(),

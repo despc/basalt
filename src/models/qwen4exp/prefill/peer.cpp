@@ -47,7 +47,7 @@ void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
 
 // The peer card's prompt buffers for routed-only chunks of up to `Tp` tokens in groups of `G` rows: the shared
 // transport's dimensions, in one place so that the tier's reserve and the allocation count the same bytes.
-static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp) {
+static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp, bool first) {
     PeerShare::Dims d;
     d.n_embd = N;
     d.n_ff = FF;
@@ -74,7 +74,9 @@ static PeerShare::Dims share_dims(int64_t Tp, int64_t G, const MmqPlan& mp) {
         const char* e = std::getenv("BASALT_PEER_COMBINE");
         return !(e != nullptr && e[0] == '0');
     }();
-    d.combine = combine_on;   // (the FP4 share upstream removed kept its rows)
+    // All peers combine their rows into FP16+scale sums; peer 0 writes bo on s_rows and further peers add into bo on join.
+    d.combine = combine_on;
+    d.combine_add = !first && d.combine;
     // the sums as FP16 rows with a power-of-two scale per row; BASALT_PEER_SUMS16=0 keeps them FP32
     static const bool sums16_on = [] {
         const char* e = std::getenv("BASALT_PEER_SUMS16");
@@ -100,43 +102,56 @@ static int64_t peer_tokens(int64_t chunk, int dev) {
     return std::min<int64_t>({chunk, peer_alike() ? chunk : no_fp4 ? kPeerNoFp4Rows : kPeerSlowRows, stream_all_min() - 1});
 }
 
-uint64_t Prefill::peer_bytes(int64_t chunk, int peer_dev) {
+uint64_t Prefill::peer_bytes(int64_t chunk, int peer_dev, bool first) {
     if (!mmq_plan().any) return 0;
     const int64_t Tp = peer_tokens(chunk, peer_dev);
-    return PeerShare::peer_bytes(share_dims(Tp, Tp, mmq_plan()));
+    const int64_t G = std::min<int64_t>(Tp, 2048);
+    return PeerShare::peer_bytes(share_dims(Tp, G, mmq_plan(), first));
 }
 
-bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
+bool Prefill::set_peers(const std::vector<core::PeerExperts*>& peers, std::string& err) {
     Impl& m = *impl_;
-    if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
-    // The peer takes the rows of the routed-only chunks (below stream_all_min()) up to kPeerSlowRows tokens
-    // (kPeerNoFp4Rows for an NVFP4 pack on a card without FP4 tensor cores): the activations and result rows cross
-    // through host staging (cudaMemcpyPeerAsync) and the streamed ring stays off.
+    m.pp.reset();
     if (!mmq_plan().any) { err = "prefill peer: needs the MMQ prompt path"; return false; }
-    auto pp = std::make_unique<PeerPrefill>();
-    pp->peer = peer;
-    pp->T_max = peer_tokens(m.T_max, peer->device());
-    pp->G = pp->T_max;   // one expert never has more rows than the chunk has tokens
-    pp->cap_rows = pp->T_max * K;
-    int prim = 0;
-    cudaGetDevice(&prim);
-    pp->dev = peer->device();
-    pp->share = std::make_unique<PeerShare>();
-    std::string e2;
-    const bool ok = pp->share->open(prim, pp->dev, share_dims(pp->T_max, pp->G, mmq_plan()), e2);
-    size_t fb = 0, tb = 0;
-    {
-        const core::OnDevice od(pp->dev);
-        basalt::core::gpu_mem_info(&fb, &tb);
+    std::unique_ptr<PeerPrefill> first;
+    for (auto* peer : peers) {
+        if (!peer || !peer->valid()) continue;
+        auto pp = std::make_unique<PeerPrefill>();
+        pp->peer = peer;
+        pp->T_max = peer_tokens(m.T_max, peer->device());
+        pp->G = std::min<int64_t>(pp->T_max, 2048);   // cap launch_rows to keep peer scratch compact at T=4096
+        int prim = 0;
+        cudaGetDevice(&prim);
+        pp->dev = peer->device();
+        if (cudaDeviceGetAttribute(&pp->cc_major, cudaDevAttrComputeCapabilityMajor, pp->dev) != cudaSuccess) {
+            cudaGetLastError();
+            pp->cc_major = 0;
+        }
+        pp->share = std::make_unique<PeerShare>();
+        std::string e2;
+        const bool ok = pp->share->open(prim, pp->dev, share_dims(pp->T_max, pp->G, mmq_plan(), !first), e2);
+        size_t fb = 0, tb = 0;
+        {
+            const core::OnDevice od(pp->dev);
+            if (ok && !first && pp->cc_major >= 10 && MAXBLOB() > 0) {
+                if (cudaMalloc(&pp->ram_tmp, (size_t) MAXBLOB()) != cudaSuccess) {
+                    cudaGetLastError();
+                    pp->ram_tmp = nullptr;
+                }
+            }
+            basalt::core::gpu_mem_info(&fb, &tb);
+        }
+        if (!ok) {
+            cudaGetLastError();
+            err = "prefill peer GPU " + std::to_string(pp->dev) + ": " + e2;
+            return false;
+        }
+        basalt::log::info("basalt prefill", "peer GPU %d computes its experts' rows of each prompt chunk up to %lld tokens, with "
+                          "compact group buffers; %zu MiB left free on it", pp->dev, (long long) pp->T_max, fb >> 20);
+        if (first) first->more.push_back(std::move(pp));
+        else first = std::move(pp);
     }
-    if (!ok) {
-        cudaGetLastError();
-        err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib)";
-        return false;
-    }
-    basalt::log::info("basalt prefill", "peer GPU %d computes its experts' rows of each prompt chunk up to %lld tokens, with "
-                      "compact group buffers; %zu MiB left free on it", pp->dev, (long long) pp->T_max, fb >> 20);
-    m.pp = std::move(pp);
+    m.pp = std::move(first);
     return true;
 }
 

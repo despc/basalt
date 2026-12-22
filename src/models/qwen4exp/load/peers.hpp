@@ -41,6 +41,20 @@ public:
     TierPeers(basalt::core::PeerExperts& first, std::vector<std::unique_ptr<basalt::core::PeerExperts>>& more)
         : first_(first), more_(more) {}
 
+    static bool plan_before_ram(const basalt::model::GpuCards& gpus) {
+        if (gpus.mode != basalt::program::GpuMode::Peer || gpus.cards.size() < 3) return false;
+        for (const auto& card : gpus.cards)
+            if (card.info.cc_major != gpus.cards.front().info.cc_major) return true;
+        return false;
+    }
+
+    bool has(int64_t layer, int64_t expert) const {
+        if (first_.valid() && first_.has(layer, expert)) return true;
+        for (const auto& peer : more_)
+            if (peer->valid() && peer->has(layer, expert)) return true;
+        return false;
+    }
+
     /// Set before peer_open.
     void set_open(const Open& in);
     /// Card `card`'s tier (1 = the first peer).

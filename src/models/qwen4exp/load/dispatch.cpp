@@ -91,8 +91,7 @@ int dispatch(Context& context) {
                 const size_t i = (size_t) (l * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
-                bool on_peer = peer.valid() && peer.has(l, e);
-                for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
+                const bool on_peer = context.peers->has(l, e);
                 if (on_gpu) b_vram += blob;
                 else if (on_peer) b_peer += blob;
                 else if (arena_ok) b_ram += blob;

@@ -232,7 +232,10 @@ int QfnEngine::init_memory() {
     if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
         int64_t n_top = 0;
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
-            return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));
+            const int32_t slot = host_res[(size_t) l * g.n_expert + (size_t) e];
+            // The prompt overwrites the borrowed tail. Keep its experts ahead of extra peer copies.
+            if (!xpeers.empty() && lend_first >= 0 && slot >= lend_first) return false;
+            return slot >= 0 || (peer.valid() && peer.has(l, e));
         }, o.resident_pin, n_top);
         if (add > 0) {
             basalt::platform::watch_resident_ram(true, src.resident_bytes() + add);

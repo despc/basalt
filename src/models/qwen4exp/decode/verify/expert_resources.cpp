@@ -32,7 +32,7 @@ using namespace verify_detail;
 // How many of a layer's m missed experts go over the bus (the rest to the pool) so that both finish together, for each m: the pool
 // at 45 GB/s with a fixed start, the copies at the link's rate (`link_gbps`: measured while windows run, seeded from the probe)
 std::vector<int32_t> Verifier::staged_table(int64_t blob, int stage_slots, double link_gbps) {
-    constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
+    constexpr double kPoolBytesPerUs = 35e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
     const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / (link_gbps * 1e3);
     std::vector<int32_t> kt((size_t) basalt::kernels::kDmCap + 1, 0);
     for (int m = 1; m <= basalt::kernels::kDmCap; ++m) {
@@ -243,10 +243,10 @@ bool Verifier::dm_init(std::string& err) {
     // is never staged; the addresses are read again before a batch window when the source's places moved (a swap).
     // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
     // memory at once.
-    bool stage = !float_rows && d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
-                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0;
-    for (int64_t l = 1; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
-    const int64_t blob = (int64_t) lay.fmt[0].bytes, stride = dec_moe_stage_stride(blob);
+    bool stage = !float_rows && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
+                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0);
+    for (int64_t l = 0; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes % 16 == 0;
+    const int64_t blob = (int64_t) lay.max_blob, stride = dec_moe_stage_stride(blob);
     const int stage_slots =
         (int) std::min<int64_t>(kDmStageMax, (int64_t) (kStagingBlobs * (int64_t) lay.max_blob) / stride);
     if (stage && stage_slots >= 1) {

@@ -95,7 +95,16 @@ int resident_load(Context& context) {
         }
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
-        const auto& rank = stages.empty() ? profile : profile_all;
+        // Place uncovered experts before redundant peer copies, preserving profile order within each group.
+        std::vector<std::pair<int32_t, int32_t>> ram_rank;
+        if (TierPeers::plan_before_ram(o.gpus) && !peer.valid()) {
+            if (const int rc = context.open_peer()) return rc;
+            ram_rank = profile;
+            std::stable_partition(ram_rank.begin(), ram_rank.end(), [&](const auto& pr) {
+                return !context.peers->has(pr.first, pr.second);
+            });
+        }
+        const auto& rank = !ram_rank.empty() ? ram_rank : (stages.empty() ? profile : profile_all);
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
                                                      resident_headroom, o.resident_budget, &rank);
         std::string whole_err;

@@ -28,22 +28,6 @@ using namespace detail;
 // Per MoE layer the peer computes the rows routed to the experts it holds, with the products the primary would run on
 // them (MMQ from its own slots gathered into group buffers), and the rows land in the primary's Dm - the rows are laid
 // out local-first, so the peer's are one contiguous block at the end.
-struct PeerPrefill {
-    core::PeerExperts* peer = nullptr;
-    int dev = -1;
-    int64_t cap_rows = 0, T_max = 0;
-    // a group = up to MMQ_GROUP experts and at most G rows, one launch
-    int64_t G = 0;
-    std::unique_ptr<PeerShare> share;
-};
-
-// A peer group buffer: gate/up of up to MMQ_GROUP experts and a zeroed tail, then from this offset their down matrices,
-// a zeroed tail and the NVFP4 scale tails (grp_scales).
-inline size_t peer_down_at(const MmqPlan& mp) { return al256(MMQ_GROUP * mp.gu_max + MMQ_TAIL); }
-
-// Copies a blob from the peer card's memory to the primary through pinned host buffers with only asynchronous calls:
-// the peer's device-to-host copies run ahead of the primary's host-to-device ones, and no host thread blocks in a
-// synchronous staged peer copy.
 struct PeerStage {
     // a failed call here would let a buffer be reused early and corrupt weights silently: stop instead
     static void must(cudaError_t e, const char* what) {
@@ -119,5 +103,56 @@ struct PeerStage {
     }
     ~PeerStage() { release(); }
 };
+
+struct PeerPrefill {
+    core::PeerExperts* peer = nullptr;
+    int dev = -1;
+    int cc_major = 0;
+    int64_t T_max = 0;
+    // a group = up to MMQ_GROUP experts and at most G rows, one launch
+    int64_t G = 0;
+    uint8_t* ram_tmp = nullptr;   // one MAXBLOB() staging slot on fast peer for pinned RAM experts
+    std::unique_ptr<PeerShare> share;
+    std::vector<std::unique_ptr<PeerPrefill>> more;
+
+    ~PeerPrefill() {
+        if (ram_tmp != nullptr && dev >= 0) {
+            const core::OnDevice od(dev);
+            cudaFree(ram_tmp);
+            ram_tmp = nullptr;
+        }
+    }
+
+    PeerPrefill& at(size_t i) { return i == 0 ? *this : *more[i - 1]; }
+    size_t count() const { return 1 + more.size(); }
+    size_t fast_peer_idx() {
+        for (size_t i = 0; i < count(); ++i)
+            if (at(i).cc_major >= 10 && at(i).ram_tmp != nullptr) return i;
+        return count();
+    }
+    void send_activations_all(int gu_type, const float* x, int n_tokens, void* main_stream) {
+        if (!share) return;
+        for (size_t i = 0; i < more.size(); ++i)
+            if (more[i] && more[i]->share && n_tokens <= more[i]->T_max)
+                share->wait_peer_activations_from(*more[i]->share);
+        if (!share->send_activations(gu_type, x, n_tokens, main_stream)) return;
+        const void* hxq = share->host_activations();
+        void* ev = share->activations_event();
+        for (size_t i = 0; i < more.size(); ++i)
+            if (more[i] && more[i]->share && n_tokens <= more[i]->T_max)
+                more[i]->share->receive_activations(gu_type, x, hxq, ev, n_tokens);
+    }
+    size_t owner(int64_t layer, int32_t expert, int64_t tokens) {
+        for (size_t i = 0; i <= more.size(); ++i) {
+            auto& p = at(i);
+            if (tokens <= p.T_max && p.peer->has(layer, expert)) return i + 1;
+        }
+        return 0;
+    }
+};
+
+// A peer group buffer: gate/up of up to MMQ_GROUP experts and a zeroed tail, then from this offset their down matrices,
+// a zeroed tail and the NVFP4 scale tails (grp_scales).
+inline size_t peer_down_at(const MmqPlan& mp) { return al256(MMQ_GROUP * mp.gu_max + MMQ_TAIL); }
 
 }  // namespace basalt::prefill

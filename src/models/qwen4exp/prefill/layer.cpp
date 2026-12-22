@@ -54,7 +54,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         if (half != 0 && T >= early_act_upmix_min() && ppc != nullptr && ppc->share && !stream_all && mmq_plan().any &&
             mmq_plan().layer[(size_t) l]) {
             const basalt::kernels::cpu::ExpertLayout& lay_n = basalt::kernels::cpu::expert_layout();
-            ppc->share->send_activations(lay_n.native ? lay_n.fmt[(size_t) l].gu_type : 42, m.mixed, (int) T, m.cs);
+            ppc->send_activations_all(lay_n.native ? lay_n.fmt[(size_t) l].gu_type : 42, m.mixed, (int) T, m.cs);
         }
         if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
 

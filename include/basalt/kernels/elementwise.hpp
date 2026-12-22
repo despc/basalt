@@ -113,6 +113,8 @@ void accumulate_rows(float* acc, const float* rows, const float* w, const int32_
 /// the way back from mapped host memory: dst[r, :] = fp16(src[r, :]) * scale[r] (width a multiple of 8).
 void rows_to_f16_scaled(const float* acc, uint16_t* out, float* scale, int64_t rows, int64_t width, void* stream);
 void rows_from_f16_scaled_mapped(float* dst, const void* src, const float* scale, int64_t rows, int64_t width, void* stream);
+void rows_add_from_f16_scaled_mapped(float* dst, const void* src, const float* scale, int64_t rows, int64_t width, void* stream);
+void add_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// accumulate_rows for one launch's rows of several experts at once: for each of the n_tokens tokens utok[u], its rows
 /// idx[off[u] .. off[u+1]) (in expert order), acc[utok[u], :] += w[row] * rows[row, :] in that order: the same additions,
 /// in the same order, as one accumulate_rows per expert.

@@ -100,9 +100,17 @@ size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, d
 void prompt_peer_rule(const Options& o) {
     const bool alike = o.serve && o.peer_device >= 1 && o.gpus.cards.size() >= 2 &&
                        basalt::program::gpu_cards_alike(o.gpus.cards[0].info, o.gpus.cards[1].info);
+    bool mixed_multi = o.serve && o.gpus.mode == basalt::program::GpuMode::Peer && o.gpus.cards.size() >= 3;
+    if (mixed_multi) {
+        bool any_diff = false;
+        for (const auto& c : o.gpus.cards)
+            if (c.info.cc_major != o.gpus.cards.front().info.cc_major) any_diff = true;
+        mixed_multi = any_diff;
+    }
     basalt::prefill::Prefill::set_peer_alike(alike);
-    basalt::prefill::Prefill::set_stream_all_min(alike ? (o.peer_exclusive ? 4096 : 2560)
-                                                       : basalt::prefill::Prefill::kStreamAllMinDefault);
+    basalt::prefill::Prefill::set_stream_all_min(mixed_multi ? 8192
+                                                 : alike     ? (o.peer_exclusive ? 4096 : 2560)
+                                                             : basalt::prefill::Prefill::kStreamAllMinDefault);
 }
 
 }  // namespace basalt::models::qwen4exp::engine_local

@@ -127,7 +127,8 @@ bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
             for (size_t i : tier(u).incoming())
                 if (i < seen.size()) seen[i] = 0;
         }
-        if (!tier(t).adapt(drive.d.usage.data(), seen.data(), swaps_each, perr)) return false;
+        if (!tier(t).adapt(drive.d.usage.data(), seen.data(), swaps_each, perr,
+                           src.complement_ready() ? &src : nullptr)) return false;
     }
     return true;
 }
@@ -227,9 +228,12 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
         }
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
             if (r[e] < 0) {
-                const bool on_peer = peer.valid() && peer.has(l, e);
-                if (u[e] >= 2.0f)
-                    cand.emplace_back(on_peer ? u[e] - margin : u[e], e);
+                if (u[e] < 2.0f) continue;
+                // Only promote experts backed by RAM so no tier evicts the only resident copy.
+                if (!xpeers.empty() && src.complement_ready() && !src.has_resident(l, e)) continue;
+                bool on_peer = peer.valid() && peer.has(l, e);
+                for (const auto& p : xpeers) on_peer = on_peer || (p->valid() && p->has(l, e));
+                cand.emplace_back(on_peer ? u[e] - margin : u[e], e);
             }
             else vict.emplace_back(u[e], e);
         }
@@ -428,8 +432,13 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
             }
         }
         if (p2p) peer.hold(s.layer, s.in);
-        xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
-                      peer.valid() && peer.has(s.layer, s.in), p2p});
+        int8_t pt = -1;
+        if (peer.valid() && peer.has(s.layer, s.in)) pt = 0;
+        else {
+            for (size_t q = 0; q < xpeers.size(); ++q)
+                if (xpeers[q]->valid() && xpeers[q]->has(s.layer, s.in)) { pt = (int8_t) (1 + q); break; }
+        }
+        xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg, pt >= 0, p2p, pt});
         return true;
     };
     auto rollback_xq = [&]() {
@@ -614,9 +623,10 @@ bool QfnEngine::xq_advance(bool wait) {
     }
     for (size_t i = 0; i < xq.size(); ++i) {   // a promoted expert's peer slot takes the one CUDA0 gave up, from any layer
         const XSwap& x = xq[i];
-        if (!x.promo || (i < xq_copy_ok.size() && xq_copy_ok[i] == 0)) continue;
+        if (!x.promo || x.promo_tier < 0 || (i < xq_copy_ok.size() && xq_copy_ok[i] == 0)) continue;
         std::string perr;
-        if (!peer.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
+        basalt::core::PeerExperts& pt = x.promo_tier == 0 ? peer : *xpeers[(size_t) (x.promo_tier - 1)];
+        if (!pt.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     xq.clear();
