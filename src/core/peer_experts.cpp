@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/window_clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -349,8 +350,8 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
     if (pick.empty()) { err = "peer experts: no room or no expert left for the peer"; close(); return false; }
     std::vector<int64_t> sizes;
     for (const auto& pr : pick) sizes.push_back((int64_t) lay.blob_bytes(pr.first));
-    // in segments, so a sleep can give the slots' VRAM back and take it again at the same addresses
-    cache_.set_segment_bytes(512ll << 20);
+    // in segments when the peer card supports VMM, so a sleep can give the slots' VRAM back and take it again
+    cache_.set_segment_bytes(vmm::supported() ? (512ll << 20) : 0);
     const bool opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
                                    : cache_.open((int64_t) pick.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
     if (!opened) { err = "peer experts: " + err; close(); return false; }
