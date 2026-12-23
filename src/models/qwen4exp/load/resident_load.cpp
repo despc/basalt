@@ -219,7 +219,12 @@ int resident_load(Context& context) {
         }
     }
     // the peer's swaps keep their experts in RAM or on a GPU, never only in the file
-    if (o.peer_exclusive && peer.valid() && srcp == &src && src.complement_ready()) peer.set_exclusive(&src);
+    if (o.peer_exclusive && srcp == &src && src.complement_ready()) {
+        if (peer.valid()) peer.set_exclusive(&src);
+        if (context.xpeers != nullptr)
+            for (auto& xp : *context.xpeers)
+                if (xp != nullptr && xp->valid()) xp->set_exclusive(&src);
+    }
     return prompt_split(context);
 }
 

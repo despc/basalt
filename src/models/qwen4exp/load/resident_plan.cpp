@@ -259,7 +259,7 @@ int resident_plan(Context& context) {
             plan_hm = hm.capacity(host_tot);
             in.ram_available = plan_hm.available > 0 ? plan_hm.available : basalt::platform::available_memory();
         }
-        in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
+        in.peer = !o.peer_devices.empty() && o.resident_cpu_experts;   // peer-exclusive: any tier card(s)
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();
         in.p_cores = topo.p_cores;
@@ -342,11 +342,16 @@ int resident_plan(Context& context) {
     if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
         if (const int rc = open_peer()) return rc;
         for (int64_t l = 0; l < g.n_layers; ++l)
-            for (int64_t e = 0; e < g.n_expert; ++e)
-                if (peer.has(l, e)) {
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                bool held = peer.has(l, e);
+                if (!held && context.xpeers != nullptr)
+                    for (const auto& xp : *context.xpeers)
+                        if (xp != nullptr && xp->has(l, e)) { held = true; break; }
+                if (held) {
                     peer_only.emplace_back((int32_t) l, (int32_t) e);
                     peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 }
+            }
     }
 
     context.measure_pinned_share = measure_pinned_share;
