@@ -138,7 +138,8 @@ bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
             for (size_t i : tier(u).incoming())
                 if (i < seen.size()) seen[i] = 0;
         }
-        if (!tier(t).adapt(drive.d.usage.data(), seen.data(), swaps_each, perr)) return false;
+        if (!tier(t).adapt(drive.d.usage.data(), seen.data(), swaps_each, perr,
+                           src.complement_ready() ? &src : nullptr)) return false;
     }
     return true;
 }
@@ -364,6 +365,8 @@ bool Engine::xq_round() {
     auto plan = [&](Swap s) -> bool {
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
         const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
+        // Only promote RAM-backed or P2P-backed experts so no xpeer-only expert falls back to synchronous SSD reads.
+        if (!p2p && !xpeers.empty() && src.complement_ready() && !src.has_resident(s.layer, s.in)) return true;
         if (p2p && src.has_resident(s.layer, s.out)) {
             // a lent slot's expert keeps its RAM place, which the incoming one would not have: the layer's
             // least-routed expert without one goes instead, if that is still a gain
@@ -404,8 +407,13 @@ bool Engine::xq_round() {
             if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
         if (p2p) peer.hold(s.layer, s.in);
-        xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
-                      peer.valid() && peer.has(s.layer, s.in), p2p});
+        int8_t pt = -1;
+        if (peer.valid() && peer.has(s.layer, s.in)) pt = 0;
+        else {
+            for (size_t q = 0; q < xpeers.size(); ++q)
+                if (xpeers[q]->valid() && xpeers[q]->has(s.layer, s.in)) { pt = (int8_t) (1 + q); break; }
+        }
+        xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg, pt >= 0, p2p, pt});
         return true;
     };
     auto rollback_xq = [&]() {
@@ -617,9 +625,10 @@ bool Engine::xq_advance(bool wait) {
     }
     for (size_t i = 0; i < xq.size(); ++i) {   // a promoted expert's peer slot takes the one CUDA0 gave up, from any layer
         const XSwap& x = xq[i];
-        if (!x.promo || (i < xq_copy_ok.size() && xq_copy_ok[i] == 0)) continue;
+        if (!x.promo || x.promo_tier < 0 || (i < xq_copy_ok.size() && xq_copy_ok[i] == 0)) continue;
         std::string perr;
-        if (!peer.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
+        basalt::core::PeerExperts& pt = x.promo_tier == 0 ? peer : *xpeers[(size_t) (x.promo_tier - 1)];
+        if (!pt.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     xq.clear();

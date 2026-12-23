@@ -39,11 +39,12 @@ namespace basalt::core {
 
 // ================================ THE ADAPTER ================================
 
-// Read-ahead for what the CPU tier may read from the file: every routed id that no GPU holds.
-static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
+// Read-ahead for what the CPU tier may read from the file: every routed id that no GPU holds and that is not already pinned in RAM.
+static void advise_routed(ExpertDispatch& d, const int32_t* ids, const int32_t* ext_kind, int64_t n) {
     int32_t want[128];
     int64_t m = 0;
     for (int64_t i = 0; i < n && m < 128; ++i) {
+        if (ext_kind != nullptr && ext_kind[i] >= 0) continue;
         const int32_t e = ids[i];
         if (e < 0 || e >= d.n_expert) continue;
         if (d.host_res != nullptr && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
@@ -135,10 +136,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += d.usage_weight;
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
-    if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
+    if (n <= kMaxWindowEntries) advise_routed(d, ids, ext ? d.plan->ext_kind : nullptr, n);
     if (ext) {
         for (int64_t i = 0; i < n; ++i) kind[i] = d.plan->ext_kind[i];
     } else if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {

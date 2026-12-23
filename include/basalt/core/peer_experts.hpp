@@ -179,7 +179,9 @@ public:
     /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
-    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
+    /// With backing, both sides of a swap must have a RAM copy so the peer never evicts the only resident copy.
+    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err,
+               const FileExpertSource* backing = nullptr);
     void apply_pending(bool wait);
     /// The first half of `apply_pending`: once the evictions' copies landed, queue the incoming experts' copies and
     /// return without waiting for them (`apply_pending` then lands them).  False when `wait` is off and they are not done.

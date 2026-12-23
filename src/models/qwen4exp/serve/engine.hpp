@@ -320,7 +320,7 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; int8_t promo_tier; };
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};

@@ -1,5 +1,55 @@
 # Qwen4 (Qwen3.8 Flash-Next and Qwen4-35B-A3B) targets. Per-file flags (--use_fast_math) are set in the cmake/ modules by source path.
 
+# CUDA 12.9's ptxas miscompiles the sm_120-only TMA/mbarrier kernels in hc_fused.cu (and mid_chain.cu which includes it).
+# When building with PEER_VOLTA on CUDA 12.9, compile those sm_120-only TUs with CUDA 13's nvcc if installed.
+set(_qwen4_hc_cuda13_sources
+  src/models/qwen4exp/kernels/mid_chain.cu
+  src/models/qwen4exp/kernels/mid_chain_a3b.cu
+  src/models/qwen4exp/kernels/mid_chain_a3b_tp2.cu
+  src/models/qwen4exp/kernels/hc_fused.cu
+  src/models/qwen4exp/kernels/hc_fused_a3b.cu
+)
+set(_qwen4_hc_sources ${_qwen4_hc_cuda13_sources})
+set(_qwen4_hc_objs "")
+if(PEER_VOLTA AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+  find_program(BASALT_CUDA13_NVCC NAMES nvcc PATHS /usr/local/cuda-13.0/bin /usr/local/cuda/bin NO_DEFAULT_PATH)
+  if(BASALT_CUDA13_NVCC)
+    get_filename_component(_cuda13_bin "${BASALT_CUDA13_NVCC}" DIRECTORY)
+    get_filename_component(_cuda13_root "${_cuda13_bin}" DIRECTORY)
+    message(STATUS "basalt: compiling sm_120-only qwen4exp hc_fused/mid_chain TUs with ${BASALT_CUDA13_NVCC}")
+    set(_qwen4_hc_sources "")
+    set(_cuda13_defs -DBASALT_CUDA_CC=${BASALT_CUDA_CC} -DBASALT_PEER_VOLTA=1)
+    if(BASALT_MIXED_CUDA)
+      list(APPEND _cuda13_defs -DBASALT_MIXED_CUDA=1)
+    endif()
+    if(BASALT_NVTX)
+      list(APPEND _cuda13_defs -DBASALT_NVTX=1)
+    endif()
+    file(GLOB _qwen4_hc_deps "${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/kernels/hc_fused*.cuh"
+                              "${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen4exp/kernels/hc_fused.cu")
+    foreach(_src IN LISTS _qwen4_hc_cuda13_sources)
+      get_filename_component(_name "${_src}" NAME)
+      set(_obj "${CMAKE_CURRENT_BINARY_DIR}/qwen4_cuda13/${_name}.o")
+      add_custom_command(
+        OUTPUT "${_obj}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/qwen4_cuda13"
+        COMMAND "${BASALT_CUDA13_NVCC}"
+          ${_cuda13_defs}
+          -I${CMAKE_CURRENT_SOURCE_DIR}/include
+          -isystem ${_cuda13_root}/targets/x86_64-linux/include
+          -O3 -DNDEBUG -std=c++20
+          "--generate-code=arch=compute_${BASALT_CUDA_CC},code=[compute_${BASALT_CUDA_CC},sm_${BASALT_CUDA_CC}]"
+          -c "${CMAKE_CURRENT_SOURCE_DIR}/${_src}"
+          -o "${_obj}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_src}" ${_qwen4_hc_deps}
+        COMMENT "Building CUDA 13.0 object ${_name}.o"
+        VERBATIM
+      )
+      list(APPEND _qwen4_hc_objs "${_obj}")
+    endforeach()
+  endif()
+endif()
+
 # The model's CUDA kernels: GDN, gated residual, QSA, heads, router, shared expert, verify, KV, control vectors.
 add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/ngram.cpp
@@ -54,12 +104,9 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/i8p_head.cu
   src/models/qwen4exp/kernels/dense_sk.cu
   src/models/qwen4exp/kernels/dense_sk_q8.cu
-  src/models/qwen4exp/kernels/mid_chain.cu
-  src/models/qwen4exp/kernels/mid_chain_a3b.cu
-  src/models/qwen4exp/kernels/mid_chain_a3b_tp2.cu
+  ${_qwen4_hc_sources}
+  ${_qwen4_hc_objs}
   src/models/qwen4exp/kernels/qsa_mid.cu
-  src/models/qwen4exp/kernels/hc_fused.cu
-  src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
   src/models/qwen4exp/kernels/tp_qwen4.cu
