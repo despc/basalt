@@ -20,10 +20,11 @@ bool Prefill::Run::Chunk::Experts::execute() {
         Group group(*this);
         if (!group.execute()) {
             if (cpu_fut.valid()) (void) cpu_fut.get();
-            if (peer_now) {
+            for (size_t pi = 0; pi < peer_now.size(); ++pi) {
+                if (!peer_now[pi]) continue;
                 std::string jerr;
-                (void) ppc->share->join(m.cs, jerr);
-                peer_now = false;
+                (void) pps[pi]->share->join(m.cs, jerr);
+                peer_now[pi] = 0;
             }
             return false;
         }

@@ -82,7 +82,7 @@ bool Prefill::Run::Chunk::start_stream() {
     // snapshot stays off until a cheaper host view of routing exists; elsewhere the flag is false
     // and the snapshot path runs unchanged.
     const bool readbacks_stall = basalt::platform::gpu_memory_pages();
-    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on
+    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && pps.empty() && m.hist_on
         && !readbacks_stall) {
         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
         route_snapshot.stream = cs;
@@ -109,7 +109,7 @@ bool Prefill::Run::Chunk::start_stream() {
             seq_start[(size_t) l] = seq.size();
             for (int32_t e = 0; e < m.g->n_expert; ++e) {
                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                if (ppc && ppc->peer && ppc->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                if (has_peer_at(l, e)) continue;   // multi-GPU: computed on (or read from) a peer
                 int job = -1;
                 const uint8_t* b = nullptr;
                 if (m.ring_peer && m.ring_peer->exclusive() && m.ring_peer->has(l, e)) {   // no host copy: from the peer

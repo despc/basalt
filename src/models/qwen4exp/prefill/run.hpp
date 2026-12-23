@@ -149,8 +149,20 @@ struct Prefill::Run::Chunk {
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
     const bool stream_all = (m.tp_sync != nullptr || m.ring > STAGE) && T >= stream_all_min() && m.src != nullptr;
-    // the peer takes the rows of a routed-only chunk up to its buffers' size
-    PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
+    // the peers take the rows of a routed-only chunk up to their buffers' size
+    std::vector<PeerPrefill*> pps = [&] {
+        std::vector<PeerPrefill*> v;
+        if (m.peer_share) {
+            for (const auto& p : m.peers)
+                if (p && T <= p->T_max) v.push_back(p.get());
+        }
+        return v;
+    }();
+    bool has_peer_at(int64_t l, int32_t e) const {
+        for (const PeerPrefill* p : pps)
+            if (p->peer && p->peer->has(l, e)) return true;
+        return false;
+    }
     std::vector<StreamEntry> seq;
     std::vector<size_t> seq_start;
     size_t consumed = 0;

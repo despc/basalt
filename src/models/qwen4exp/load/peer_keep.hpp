@@ -16,7 +16,7 @@ struct PeerKeep {
 };
 
 inline uint64_t peer_keep_bytes(const PeerKeep& k, bool first) {
-    const uint64_t sum = k.tier + k.pin_map + (first ? k.split + k.prompt : 0);
+    const uint64_t sum = k.tier + k.pin_map + k.prompt + (first ? k.split : 0);
     return (sum + ((uint64_t) 1 << 20) - 1) >> 20 << 20;   // whole MiB
 }
 

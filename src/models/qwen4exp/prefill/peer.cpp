@@ -32,7 +32,12 @@ void Prefill::set_ring_remote(const int32_t* res, const core::ExpertCache* cache
 }
 
 void Prefill::set_peer_share(bool on) { impl_->peer_share = on; }
-int64_t Prefill::peer_routed_rows_max() const { return impl_->pp ? impl_->pp->T_max : 0; }
+int64_t Prefill::peer_routed_rows_max() const {
+    if (impl_->peers.empty()) return 0;
+    int64_t best = impl_->peers.front()->T_max;
+    for (const auto& p : impl_->peers) best = std::min(best, p->T_max);
+    return best;
+}
 
 void Prefill::set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
     if (layer_end < 0 && impl_->g != nullptr) layer_end = impl_->g->n_layers;   // after init: resolved here
@@ -57,7 +62,7 @@ static PeerShare::Dims share_dims(const core::ModelGeometry& g, int64_t Tp, int6
     d.max_rows = Tp * g.n_expert_used;   // no row cap: only the row tables grow with it
     d.n_expert = (int) g.n_expert;
     d.launch_experts = MMQ_GROUP;
-    d.launch_rows = G;
+    d.launch_rows = std::min<int64_t>(G, 2048);
     // one group buffer, as many as its own gathers had: the group's gather follows the last group's products
     d.stage_bufs = 1;
     d.bufs = 2;
@@ -82,29 +87,23 @@ Prefill::PeerMemory Prefill::peer_memory(const core::ModelGeometry& g, int64_t c
     return {PeerShare::main_bytes(dims) + mappings, PeerShare::peer_bytes(dims) + mappings, host};
 }
 
-bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
-    Impl& m = *impl_;
-    if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
-    // The peer takes the rows of the routed-only chunks (below stream_all_min()) up to kPeerSlowRows tokens
-    // (kPeerNoFp4Rows for an NVFP4 pack on a card without FP4 tensor cores): the activations and result rows cross
-    // through host staging (cudaMemcpyPeerAsync) and the streamed ring stays off.
+static bool open_peer(const core::ModelGeometry& g, int64_t T_max, core::PeerExperts* peer, std::unique_ptr<PeerPrefill>& out, std::string& err) {
     if (!mmq_plan().any) {
-        m.pp.reset();
         if (mmq_plan().mx8_any) return true;   // MXFP8 runs on CUDA0, reading peer/RAM blobs via staging
         err = "prefill peer: needs the MMQ prompt path";
         return false;
     }
     auto pp = std::make_unique<PeerPrefill>();
     pp->peer = peer;
-    pp->T_max = peer_tokens(m.T_max, peer->device());
-    pp->G = pp->T_max;   // one expert never has more rows than the chunk has tokens
+    pp->T_max = peer_tokens(T_max, peer->device());
+    pp->G = std::min<int64_t>(pp->T_max, 2048);   // compact group buffer cap (matches share_dims::launch_rows)
     pp->cap_rows = pp->T_max * K;
     int prim = 0;
     cudaGetDevice(&prim);
     pp->dev = peer->device();
     pp->share = std::make_unique<PeerShare>();
     std::string e2;
-    const bool ok = pp->share->open(prim, pp->dev, share_dims(*m.g, pp->T_max, pp->G, mmq_plan()), e2);
+    const bool ok = pp->share->open(prim, pp->dev, share_dims(g, pp->T_max, pp->G, mmq_plan()), e2);
     size_t fb = 0, tb = 0;
     {
         const core::OnDevice od(pp->dev);
@@ -117,7 +116,26 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     }
     basalt::log::info("basalt prefill", "peer GPU %d computes its experts' rows of each prompt chunk up to %lld tokens, with "
                       "compact group buffers; %zu MiB left free on it", pp->dev, (long long) pp->T_max, fb >> 20);
-    m.pp = std::move(pp);
+    out = std::move(pp);
+    return true;
+}
+
+bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
+    Impl& m = *impl_;
+    m.peers.clear();
+    if (peer == nullptr || !peer->valid()) return true;
+    std::unique_ptr<PeerPrefill> pp;
+    if (!open_peer(*m.g, m.T_max, peer, pp, err)) return false;
+    if (pp) m.peers.push_back(std::move(pp));
+    return true;
+}
+
+bool Prefill::add_peer(core::PeerExperts* peer, std::string& err) {
+    Impl& m = *impl_;
+    if (peer == nullptr || !peer->valid()) return true;
+    std::unique_ptr<PeerPrefill> pp;
+    if (!open_peer(*m.g, m.T_max, peer, pp, err)) return false;
+    if (pp) m.peers.push_back(std::move(pp));
     return true;
 }
 

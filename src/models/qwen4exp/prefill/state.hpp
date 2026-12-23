@@ -182,7 +182,7 @@ struct Prefill::Impl {
     // the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
-    std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
+    std::vector<std::unique_ptr<PeerPrefill>> peers;   // multi-GPU: peer GPUs' expert shares (set_peer / add_peer)
     bool peer_share = true;                  // set_peer_share
     core::PeerExperts* ring_peer = nullptr;  // --peer-exclusive: experts held only there are copied from its memory
     // set_ring_remote: another card's cache, read for the experts without a pinned host copy

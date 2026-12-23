@@ -12,10 +12,11 @@ bool Prefill::Run::Chunk::Experts::finish() {
         const bool ready = cpu_fut.get();
         if (!ready || cudaMemcpyAsync(m.Dm + (size_t) (T * K - rows_cpu) * N, m.cpu_rows,
                                       (size_t) rows_cpu * N * sizeof(float), cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
-            if (peer_now) {
+            for (size_t pi = 0; pi < peer_now.size(); ++pi) {
+                if (!peer_now[pi]) continue;
                 std::string jerr;
-                (void) ppc->share->join(m.cs, jerr);
-                peer_now = false;
+                (void) pps[pi]->share->join(m.cs, jerr);
+                peer_now[pi] = 0;
             }
             err = ready ? "prefill: cannot submit CPU expert results" : "prefill: reading CPU expert inputs failed";
             return false;
@@ -23,7 +24,10 @@ bool Prefill::Run::Chunk::Experts::finish() {
         owner.stats_.experts_cpu += n_cpu;
         owner.stats_.cpu_share = m.cpu_share_now;
     }
-    if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
+    for (size_t pi = 0; pi < peer_now.size(); ++pi) {
+        if (peer_now[pi] && !pps[pi]->share->join(m.cs, err)) return false;
+        peer_now[pi] = 0;
+    }
     if (!(l == 0 && ple_on) && !copy_ahead(l + 1)) return false;   // layer 1's upload of its PLE rows goes first
     const bool d16 = fp4_fused_l && fp4::tma_fits((int) N, (int) FF);   // the TMA down product's BF16 slot rows
     if (m.tp_sync != nullptr) {

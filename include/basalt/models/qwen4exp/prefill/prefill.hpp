@@ -212,6 +212,8 @@ public:
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
     /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
     bool set_peer(core::PeerExperts* peer, std::string& err);
+    /// multi-GPU: add an additional peer GPU (xpeer) to compute its resident experts' rows in parallel during prefill.
+    bool add_peer(core::PeerExperts* peer, std::string& err);
     /// The bytes `set_peer` needs on both cards (including the host-memory mappings), and in pinned host memory.
     struct PeerMemory { uint64_t main = 0, peer = 0, host = 0; };
     static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev);

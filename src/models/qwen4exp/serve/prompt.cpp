@@ -354,6 +354,13 @@ int Engine::init_prompt() {
         if (!sp.set_peer(&peer, err)) {   // the routed-only chunks' rows, up to kPeerSlowRows
             basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
+        } else {
+            for (const auto& xpe : xpeers) {
+                if (!xpe || !xpe->valid()) continue;
+                std::string xerr;
+                if (!sp.add_peer(xpe.get(), xerr))
+                    basalt::log::warn("basalt serve", "peer GPU %d prefill share skipped: %s", xpe->device(), xerr.c_str());
+            }
         }
         split_peer_rows = sp.peer_routed_rows_max();
     }
