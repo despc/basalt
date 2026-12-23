@@ -26,7 +26,7 @@ inline void* batched_address(const void* p) {
 /// with nothing queued, when the runtime has no batched copy or refuses this one: the caller copies one by one.
 inline bool memcpy_batch_async([[maybe_unused]] const std::vector<void*>& dsts, [[maybe_unused]] const std::vector<const void*>& srcs,
                                [[maybe_unused]] const std::vector<size_t>& lens, [[maybe_unused]] cudaStream_t stream) {
-#if CUDART_VERSION >= 12080
+#if CUDART_VERSION >= 13000
     if (dsts.empty()) return true;
     cudaMemcpyAttributes attrs{};
     attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
@@ -39,16 +39,9 @@ inline bool memcpy_batch_async([[maybe_unused]] const std::vector<void*>& dsts, 
         for (const void* p : dsts) to.push_back(batched_address(p));
         for (const void* p : srcs) from.push_back(batched_address(p));
     }
-#if CUDART_VERSION >= 13000
     if (cudaMemcpyBatchAsync((same ? dsts : to).data(), (same ? srcs : from).data(), lens.data(), dsts.size(), &attrs, &attrs_from, 1,
                              stream) == cudaSuccess)
         return true;
-#else
-    size_t fail_idx = 0;
-    if (cudaMemcpyBatchAsync(const_cast<void**>((same ? dsts : to).data()), const_cast<void**>((same ? srcs : from).data()),
-                             const_cast<size_t*>(lens.data()), dsts.size(), &attrs, &attrs_from, 1, &fail_idx, stream) == cudaSuccess)
-        return true;
-#endif
     (void) cudaGetLastError();
 #endif
     return false;
