@@ -15,6 +15,10 @@
 #include <limits>
 #include <utility>
 
+#ifdef BASALT_MIXED_CUDA
+#include <cuda_runtime_api.h>
+#endif
+
 namespace basalt::program {
 
 namespace {
@@ -68,7 +72,7 @@ struct NvmlCards {
     bool ok = false;
 };
 
-NvmlCards read_nvml() {
+[[maybe_unused]] NvmlCards read_nvml() {
     NvmlCards out;
     const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
     if (!lib) return out;
@@ -370,7 +374,8 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         // the build flag that would cover this card as a peer, if one would
         const std::string flag = (g.cc_major == 8 && g.cc_minor == 9) ? "-DPEER_ADA=ON"
                                : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"
-                                                                                           : std::string();
+                               : (g.cc_major == 7 && g.cc_minor == 0) ? "-DPEER_VOLTA=ON"
+                                                                      : std::string();
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
@@ -415,6 +420,27 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
 }
 
 std::vector<GpuCard> visible_gpus(bool& known) {
+#ifdef BASALT_MIXED_CUDA
+    int count = 0;
+    known = cudaGetDeviceCount(&count) == cudaSuccess;
+    std::vector<GpuCard> cards;
+    for (int i = 0; known && i < count; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) {
+            known = false;
+            return {};
+        }
+        GpuCard card;
+        card.token = std::to_string(i);
+        card.smi = i;
+        card.name = short_name(prop.name);
+        card.cc_major = prop.major;
+        card.cc_minor = prop.minor;
+        card.vram = prop.totalGlobalMem;
+        cards.push_back(std::move(card));
+    }
+    return cards;
+#else
     const NvmlCards nv = read_nvml();
     const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
     if (env == nullptr) {
@@ -444,9 +470,14 @@ std::vector<GpuCard> visible_gpus(bool& known) {
         out.push_back(c);
     }
     return out;
+#endif
 }
 
 void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& cards) {
+#ifdef BASALT_MIXED_CUDA
+    (void) visible;
+    (void) cards;
+#else
     std::string list;
     for (int i : cards) {
         if (!list.empty()) list += ',';
@@ -455,6 +486,7 @@ void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& car
     // numbers are nvidia-smi's, which is the PCI bus order; CUDA's own default order differs
     basalt::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     basalt::platform::set_env("CUDA_VISIBLE_DEVICES", list);
+#endif
 }
 
 // a card named only by its index
@@ -488,7 +520,11 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
         std::snprintf(b, sizeof b, "%.6g", v);
         shares += (shares.empty() ? "" : ",") + std::string(b);
     }
-    return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
+    std::string json = "{";
+#ifdef BASALT_MIXED_CUDA
+    json += "\"preserve_cuda_visibility\":true,";
+#endif
+    return json + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
                                      ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + (kv.empty() ? std::string() : ",\"kv\":" + kv) + ",\"spec\":" +
                                      std::to_string(spec) + ",\"max_context\":" + std::to_string(max_context) + ",") + "\"devices\":" + json_str(devices) + ",\"cards\":[" + cards + "],\"mode\":" + json_str(gpu_mode_name(c.mode)) + ",\"shares\":[" + shares + "],\"notes\":[" + notes +
            "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) +

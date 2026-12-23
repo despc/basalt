@@ -48,6 +48,11 @@ if(PEER_AMPERE)
   list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_86,code=sm_86")
   list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_80,code=sm_80")
 endif()
+set(BASALT_VOLTA_PEER_FLAGS "")
+if(PEER_VOLTA)
+  add_compile_definitions(BASALT_PEER_VOLTA=1)
+  list(APPEND BASALT_VOLTA_PEER_FLAGS "--generate-code=arch=compute_70,code=sm_70")
+endif()
 if(BASALT_PEER_ARCH_FLAGS)
   set_source_files_properties(
     src/core/device.cu
@@ -87,7 +92,6 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/iq_kernels.cu
     src/kernels/cuda/expert_plan.cu
     src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
-    src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu
@@ -95,6 +99,20 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
     PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
+endif()
+if(BASALT_VOLTA_PEER_FLAGS)
+  set_property(SOURCE
+    src/core/device.cu
+    src/core/region_copy.cu
+    src/core/card_link_probe.cu
+    src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/expert_plan.cu
+    src/models/mistral5/kernels/peer.cu
+    src/kernels/cuda/quantize_act.cu
+    src/kernels/cuda/wait_abort.cu
+    src/kernels/cuda/sampler.cu
+    src/kernels/cuda/elementwise.cu
+    APPEND PROPERTY COMPILE_OPTIONS ${BASALT_VOLTA_PEER_FLAGS})
 endif()
 
 # ---- kernels ----
@@ -210,6 +228,14 @@ if(BASALT_PEER_ARCH_FLAGS)
       src/kernels/cuda/native_mmvq_wide_q80.cu   # wide (ncols > 8) MMVQ windows the peer's head split dispatches to
       src/kernels/cuda/native_mmvq_wide_kquant.cu
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
+endif()
+if(BASALT_VOLTA_PEER_FLAGS)
+  set_property(SOURCE
+      src/kernels/cuda/native_mmvq.cu
+      src/kernels/cuda/native_mmvq_mx.cu
+      src/kernels/cuda/native_mmvq_wide_q80.cu
+      src/kernels/cuda/native_mmvq_wide_kquant.cu
+      APPEND PROPERTY COMPILE_OPTIONS ${BASALT_VOLTA_PEER_FLAGS})
 endif()
 
 # ---- engine -----------------------------------------------------

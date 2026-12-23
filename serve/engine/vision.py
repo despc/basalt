@@ -919,7 +919,7 @@ def engine_args(cfg: dict) -> list[str]:
 def child_env(cfg: dict) -> dict:
     """The engine environment: only the --gpu cards are visible."""
     env = dict(os.environ)
-    if gpu_list(cfg):                              # number cards as nvidia-smi does
+    if gpu_list(cfg) and not cfg.get("preserve_cuda_visibility"):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     if cfg.get("ram_table_share"):

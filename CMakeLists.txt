@@ -34,6 +34,12 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
+option(PEER_VOLTA "Compile peer kernels for sm_70 (Volta) in addition to sm_120 (requires CUDA 12.9)" OFF)
+option(BASALT_MIXED_CUDA "Build for Volta and Blackwell under the Linux dual CUDA dispatcher" OFF)
+if(BASALT_MIXED_CUDA)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+  add_compile_definitions(BASALT_MIXED_CUDA=1)
+endif()
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
@@ -85,8 +91,19 @@ message(STATUS "basalt: CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
 # The CUDA runtime is linked statically everywhere (CUDA code takes it so by default, CMAKE_CUDA_RUNTIME_LIBRARY), so a
 # program never needs a cudart library at run time; only the driver's own library loads. cuBLAS is reached through
 # `cublas_library` (cmake/cublas.cmake), never linked.
-set(_gpu_runtime_target CUDA::cudart_static)
+if(BASALT_MIXED_CUDA)
+  set(_gpu_runtime_target CUDA::cudart)
+else()
+  set(_gpu_runtime_target CUDA::cudart_static)
+endif()
 set(_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+
+if(BASALT_MIXED_CUDA)
+  add_library(basalt-dual-cuda SHARED src/platform/linux/cuda_dual/dispatch.cpp)
+  target_include_directories(basalt-dual-cuda PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_compile_options(basalt-dual-cuda PRIVATE -Wno-deprecated-declarations)
+  target_link_libraries(basalt-dual-cuda PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 # MSVC reports __cplusplus as 199711L unless /Zc:__cplusplus is given. cuda.h applies alignas(TENSOR_MAP_ALIGN) to
 # CUtensorMap only when __cplusplus says C++11 or later, so without the option the type keeps the 8-byte alignment

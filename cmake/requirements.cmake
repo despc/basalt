@@ -96,6 +96,9 @@ function(basalt_check_build_tools)
     _basalt_requirement_failed("${_nvcc} does not run (`nvcc --version` failed): reinstall CUDA ${BASALT_CUDA_MIN} or "
                                "newer (${_basalt_cuda_url})")
   endif()
+  if(PEER_VOLTA)
+    set(BASALT_CUDA_MIN "12.9")
+  endif()
   if(CMAKE_MATCH_1 VERSION_LESS BASALT_CUDA_MIN)
     _basalt_requirement_failed("${_nvcc} is CUDA ${CMAKE_MATCH_1}, and Basalt needs CUDA ${BASALT_CUDA_MIN} or newer: "
                                "install it from ${_basalt_cuda_url}")

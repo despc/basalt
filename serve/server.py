@@ -283,6 +283,7 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             cfg["spec"] = plan.get("spec")
             cfg["kv"] = plan.get("kv")                          # the model's --kv formats, if it takes the flag
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
+            cfg["preserve_cuda_visibility"] = plan.get("preserve_cuda_visibility", False)
             if "pool_plans" not in cfg:
                 cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
                 for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
