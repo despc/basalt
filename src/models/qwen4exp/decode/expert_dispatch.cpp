@@ -48,6 +48,7 @@ static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
         if (e < 0 || e >= d.n_expert) continue;
         if (d.host_res != nullptr && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
         if (d.peer != nullptr && d.peer->has(d.layers, e)) continue;
+        if (d.src != nullptr && d.src->pinned(d.layers, e)) continue;
         bool seen = false;
         for (int64_t j = 0; j < m && !seen; ++j) seen = want[j] == e;
         if (!seen) want[m++] = e;

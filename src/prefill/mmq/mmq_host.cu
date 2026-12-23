@@ -4,8 +4,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 
-#include <cuda.h>
-
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -17,6 +16,22 @@
     std::abort();
 }
 
+// (Lapilli, V100) mmq.cuh's variant 1 (NVFP4 on the tensor cores, bitwise the dp4a path's results; the
+// default): 1 on, 2 off, 0 as BASALT_MMQ_HMMA says (read once: 0 turns it off, unset leaves it on)
+namespace {
+std::atomic<int> g_mmq_hmma{0};
+}
+void mmq_hmma_set(int mode) { g_mmq_hmma.store(mode, std::memory_order_relaxed); }
+bool mmq_hmma_on() {
+    const int m = g_mmq_hmma.load(std::memory_order_relaxed);
+    if (m == 1 || m == 2) return m == 1;
+    static const bool env = [] {
+        const char * e = std::getenv("BASALT_MMQ_HMMA");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return env;
+}
+
 int ggml_cuda_get_device() {
     int id = 0;
     CUDA_CHECK(cudaGetDevice(&id));
@@ -24,21 +39,8 @@ int ggml_cuda_get_device() {
 }
 
 void ggml_cuda_func_load(const void * symbol) {
-    using Load = CUresult (CUDAAPI *)(CUfunction);
-    static const Load load = [] {
-        void * p = nullptr;
-        cudaDriverEntryPointQueryResult q{};
-        if (cudaGetDriverEntryPointByVersion("cuFuncLoad", &p, 12040, cudaEnableDefault, &q) != cudaSuccess ||
-            q != cudaDriverEntryPointSuccess) {
-            (void) cudaGetLastError();
-            p = nullptr;
-        }
-        return (Load) p;
-    }();
-    cudaFunction_t f = nullptr;
-    CUDA_CHECK(cudaGetFuncBySymbol(&f, symbol));
-    if (load == nullptr || load((CUfunction) f) != CUDA_SUCCESS)
-        GGML_ABORT("cannot load a kernel (cuFuncLoad)");
+    cudaFuncAttributes attributes{};
+    CUDA_CHECK(cudaFuncGetAttributes(&attributes, symbol));
 }
 
 const ggml_cuda_device_info & ggml_cuda_info() {
