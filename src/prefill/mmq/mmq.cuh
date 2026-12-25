@@ -199,16 +199,20 @@ static constexpr __device__ int ggml_cuda_mmq_get_rows_per_warp(ggml_type type, 
 // V100 with this same "ampere" table. A COMPILE-TIME choice, the same for the host (shared memory size) and the device
 // (functions); -DBASALT_MMQ_DP4A=0 selects the emulated mma path instead.
 #ifndef BASALT_MMQ_DP4A
+#ifdef BASALT_PEER_VOLTA
 #define BASALT_MMQ_DP4A 1
+#else
+#define BASALT_MMQ_DP4A 0
 #endif
-// Both architectures in a mixed build use the same dp4a layout, including its host launch sizing.
+#endif
+// In a mixed Volta + Blackwell build, sm_70 uses the dp4a/hmma variants (V=0/1) and cc >= 80 uses native mma (V=2).
 #if BASALT_MMQ_DP4A && defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && !defined(BASALT_MIXED_CUDA)
 #error "BASALT_MMQ_DP4A requires sm_70 or a mixed CUDA build"
 #endif
 #include "mmq_dp4a_sizes.cuh"
 
-static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config & config) {
-    if (ggml_cuda_mmq_dp4a_type(config.type)) {   // the dp4a path's tiles
+static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_mmq_config & config, const int V = 0) {
+    if (V != 2 && ggml_cuda_mmq_dp4a_type(config.type)) {   // the dp4a path's tiles
         const tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(config.type, config.I);
         return (txs.qs + txs.dm + txs.sc) * 4;
     }
@@ -224,6 +228,7 @@ static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_
 // cores (mmq_hmma_funcs.cuh: bitwise the dp4a results; 34 KB more shared memory at J = 128), when chosen at run time
 // (mmq_hmma_on); 0 = the dp4a or mma functions of the type.  A tile the variant does not apply to stays variant 0.
 static constexpr __host__ __device__ int mmq_hmma_variant(const ggml_type type, const int J, const int V) {
+    if (V == 2) return ggml_cuda_mmq_dp4a_type(type) ? 2 : 0;
     return V == 1 && type == GGML_TYPE_NVFP4 && ggml_cuda_mmq_dp4a_type(type) && J % 16 == 0 ? 1 : 0;
 }
 // BASALT_MMQ_HMMA=1 (read once) or mmq_hmma_set(1): variant 1; mmq_hmma_set(2): variant 0 whatever the variable says
@@ -287,27 +292,27 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             ggml_cuda_mmq_write_back_hmma<type, J, fallback>);
     }
     // the original dp4a functions for these four formats (paired as in llama.cpp 3cf03257)
-    if constexpr (ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q8_0) {
+    if constexpr (V != 2 && ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q8_0) {
         return ggml_cuda_mmq_util_funcs(
             ggml_cuda_mmq_load_tiles_q8_0_dp4a<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
             ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
-    } else if constexpr (ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q5_1) {
+    } else if constexpr (V != 2 && ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q5_1) {
         return ggml_cuda_mmq_util_funcs(
             ggml_cuda_mmq_load_tiles_q5_1_dp4a<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a<type, J, fallback>,
             ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
-    } else if constexpr (ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q4_K) {
+    } else if constexpr (V != 2 && ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q4_K) {
         return ggml_cuda_mmq_util_funcs(
             ggml_cuda_mmq_load_tiles_q4_K_dp4a<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a<type, J, fallback>,
             ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
-    } else if constexpr (ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q5_K) {
+    } else if constexpr (V != 2 && ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q5_K) {
         return ggml_cuda_mmq_util_funcs(
             ggml_cuda_mmq_load_tiles_q5_K_dp4a<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_q5_K_q8_1_dp4a<type, J, fallback>,
             ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
-    } else if constexpr (ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_NVFP4) {   // (Lapilli, V100)
+    } else if constexpr (V != 2 && ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_NVFP4) {   // (Lapilli, V100)
         return ggml_cuda_mmq_util_funcs(
             ggml_cuda_mmq_load_tiles_nvfp4_dp4a<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_nvfp4_q8_1_dp4a<type, J, fallback>,
@@ -938,7 +943,7 @@ struct mmq_args {
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int V = 0) {
     const size_t nbs_ids = config.J*sizeof(int);
-    const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config);
+    const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, V);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
     const size_t nbs_yh = mmq_hmma_variant(config.type, config.J, V) == 1 ? (size_t) mmq_hmma_nbytes_yh(config.J) : 0;
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int)) + nbs_yh;
@@ -1124,6 +1129,13 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 
 template <ggml_type type>
 void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    if constexpr (ggml_cuda_mmq_dp4a_type(type)) {
+        if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= 800) {
+            if (args.nrows_x % 128 == 0) mul_mat_q_switch_J<type, false, 2>(ctx, args, stream);
+            else mul_mat_q_switch_J<type, true, 2>(ctx, args, stream);
+            return;
+        }
+    }
     if constexpr (mmq_hmma_variant(type, 16, 1) == 1) {   // (Lapilli, V100) NVFP4 on the tensor cores when chosen
         if (mmq_hmma_on()) {
             if (args.nrows_x % 128 == 0) mul_mat_q_switch_J<type, false, 1>(ctx, args, stream);
@@ -1165,7 +1177,15 @@ static void mul_mat_q_load_J(const size_t smpbo, bool pointer_weights) {
 
 template <ggml_type type>
 void mul_mat_q_load(int64_t nrows_x, bool pointer_weights) {
-    const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const size_t smpbo = dev.smpbo;
+    if constexpr (ggml_cuda_mmq_dp4a_type(type)) {
+        if (dev.cc >= 800) {
+            if (nrows_x % 128 == 0) mul_mat_q_load_J<type, false, 8, 2>(smpbo, pointer_weights);
+            else mul_mat_q_load_J<type, true, 8, 2>(smpbo, pointer_weights);
+            return;
+        }
+    }
     if constexpr (mmq_hmma_variant(type, 16, 1) == 1) {   // the tiles mul_mat_q_case launches when the variant is on
         if (mmq_hmma_on()) {
             if (nrows_x % 128 == 0) mul_mat_q_load_J<type, false, 8, 1>(smpbo, pointer_weights);

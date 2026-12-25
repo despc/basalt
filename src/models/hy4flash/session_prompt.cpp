@@ -202,6 +202,7 @@ void Session::release_prompt_card() {
     ring_close();
     big_.release();
     if (tier_) {
+        tier_->release_peer_reduce();
         std::string e;
         if (lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
         tier_->grow();   // the slots beside the base arena, if a short prompt took them

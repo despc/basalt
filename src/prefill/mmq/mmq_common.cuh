@@ -225,6 +225,7 @@ struct ggml_cuda_device_info {
         int    nsm;        // number of streaming multiprocessors
         size_t smpbo;      // max. shared memory per block (with opt-in)
         int    warp_size;
+        int    cc;         // compute capability (major * 100 + minor * 10)
     };
 
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};

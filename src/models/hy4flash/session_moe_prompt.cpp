@@ -188,10 +188,11 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             }
         }
     } peer_guard{share, peer_running, st};
+    const float* peer_acc = nullptr;
     if (!peer.empty()) {   // its rows after the main card's
         int64_t at = 0;
         for (int e : used) at += by_count(e);
-        std::vector<std::vector<int32_t>> tok(peer.size());
+        std::vector<std::vector<int32_t>> tok(peer.size()), pair_idx(peer.size());
         std::vector<prefill::PeerShare::Expert> ex;
         ex.reserve(peer.size());
         int64_t end = at;
@@ -200,19 +201,35 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
             tok[i].reserve((size_t) (i1 - i0));
+            pair_idx[i].reserve((size_t) (i1 - i0));
             for (int32_t idx = i0; idx < i1; ++idx) {
                 const int32_t p = by_pairs_[(size_t) idx];
                 tok[i].push_back(p / K);
+                pair_idx[i].push_back(p);
                 map_h[(size_t) p] = (int32_t) end++;
             }
             prefill::PeerShare::Expert x1;
             x1.blob = src.peer ? src.peer : src.pinned;
             x1.on_peer = src.peer != nullptr;
             x1.tok = tok[i].data();
+            x1.pair = pair_idx[i].data();
             x1.n = (int) tok[i].size();
             ex.push_back(x1);
         }
-        if (!share->run(share_layer(tl), xlat_, R, ex, pair_rows_ + (size_t) at * L, st, err)) return false;
+        float* const dst = pair_rows_ + (size_t) at * L;
+        prefill::PeerShare::Reduce red;
+        red.w_main = rw_;
+        red.w_count = (int64_t) R * K;
+        red.acc_dst = dst;
+        if (!share->run(share_layer(tl), xlat_, R, ex, dst, st, err, &red)) return false;
+        if (red.active) {
+            peer_acc = dst;
+            for (size_t i = 0; i < peer.size(); ++i) {
+                const int e = peer[i];
+                const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
+                for (int32_t idx = i0; idx < i1; ++idx) map_h[(size_t) by_pairs_[(size_t) idx]] = -1;
+            }
+        }
         peer_running = true;
         n_peer_rows_ += end - at;
     }
@@ -472,6 +489,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         put_i32(pair_map_, map_h, n_pairs);
     }
     weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
+    if (peer_acc) bk::add_inplace(lat_out_, peer_acc, (int64_t) R * L, st);
     t_moe_ms_ += now_ms() - t1;
     return true;
 }

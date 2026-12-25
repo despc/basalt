@@ -61,6 +61,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
             d.smpbo = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlockOptin);
             d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
             d.warp_size = attr(cudaDevAttrWarpSize);
+            d.cc = attr(cudaDevAttrComputeCapabilityMajor) * 100 + attr(cudaDevAttrComputeCapabilityMinor) * 10;
         }
         return in;
     }();

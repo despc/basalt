@@ -476,11 +476,28 @@ prefill::PeerShare::Layer Session::share_layer(int tl) const {
     const int F = g_.n_ff_exp;
     const float limit = g_.clamp_exp[(size_t) l];
     const bool fp4 = el.gu_type == kTypeNvfp4;
+    const int d_type = el.d_type;
     const size_t stride = stride_, tail = (size_t) el.blob_bytes - 16;
-    sl.act = [=](const float* gu, float* h, const prefill::PeerShare::Launch& x, void* stream) {
-        const ExpertTails t{x.stage + stride * (size_t) x.q0, stride, tail, x.bounds, x.n};
-        swiglu_split_clamped(gu, h, x.rows, F, limit, stream, fp4 ? &t : nullptr);
-    };
+    if ((F % 4) == 0) {
+        sl.act_quant = [F, limit, fp4, d_type, stride, tail](
+                           const float* gu, void* hq, const prefill::PeerShare::Launch& x, void* stream) {
+            basalt::prefill::mmq::ClampedTails t;
+            if (fp4) {
+                t.blobs = x.stage + stride * (size_t) x.q0;
+                t.stride = stride;
+                t.tail_off = tail;
+                t.bounds = x.bounds;
+                t.n = x.n;
+            }
+            basalt::prefill::mmq::swiglu_clamped_quantize(gu, nullptr, hq, d_type, x.rows, F, limit, stream,
+                                                          fp4 ? &t : nullptr, /*exact_exp=*/true);
+        };
+    } else {
+        sl.act = [=](const float* gu, float* h, const prefill::PeerShare::Launch& x, void* stream) {
+            const ExpertTails t{x.stage + stride * (size_t) x.q0, stride, tail, x.bounds, x.n};
+            swiglu_split_clamped(gu, h, x.rows, F, limit, stream, fp4 ? &t : nullptr);
+        };
+    }
     return sl;
 }
 

@@ -189,7 +189,10 @@ __global__ void wsum_tokens_kernel(const float* __restrict__ rows, const int32_t
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= n) return;
     float acc = 0.f;
-    for (int k = 0; k < K; ++k) acc += w[t * K + k] * rows[(size_t) map[t * K + k] * n + i];
+    for (int k = 0; k < K; ++k) {
+        const int32_t m = map[t * K + k];
+        if (m >= 0) acc += w[t * K + k] * rows[(size_t) m * n + i];
+    }
     out[(size_t) t * n + i] = acc;
 }
 
