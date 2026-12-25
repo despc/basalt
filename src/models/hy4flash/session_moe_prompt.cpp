@@ -201,7 +201,8 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         if (split_peers) {
             for (int e : peer) {
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
-                int c = src.peer ? tier_->home_card(tl, e) : def_c;
+                const bool to_fast = ringed && mirror_fast_peer_ >= 0 && mirror_dest(tl, e) == 1 && mirror_ptr(tl, e) != nullptr;
+                int c = to_fast ? mirror_fast_peer_ : (src.peer ? tier_->home_card(tl, e) : def_c);
                 if (c < 0 || (size_t) c >= nc) c = 0;
                 peer_by_c[(size_t) c].push_back(e);
             }
@@ -222,6 +223,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             for (size_t i = 0; i < pc.size(); ++i) {
                 const int e = pc[i];
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
+                const bool to_fast = ringed && mirror_fast_peer_ >= 0 && mirror_dest(tl, e) == 1 && mirror_ptr(tl, e) != nullptr;
                 const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
                 tok[i].reserve((size_t) (i1 - i0));
                 pair_idx[i].reserve((size_t) (i1 - i0));
@@ -232,8 +234,8 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
                     map_h[(size_t) p] = (int32_t) cur++;
                 }
                 prefill::PeerShare::Expert x1;
-                x1.blob = src.peer ? src.peer : src.pinned;
-                x1.on_peer = src.peer != nullptr;
+                x1.blob = to_fast ? mirror_ptr(tl, e) : (src.peer ? src.peer : src.pinned);
+                x1.on_peer = !to_fast && src.peer != nullptr;
                 x1.tok = tok[i].data();
                 x1.pair = pair_idx[i].data();
                 x1.n = (int) tok[i].size();
@@ -244,7 +246,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             red.w_main = rw_;
             red.w_count = (int64_t) R * K;
             red.acc_dst = dst;
-            if (!sh->run(sl, xlat_, R, ex, dst, st, err, &red)) return false;
+            if (!sh->run(sl, xlat_, R, ex, dst, st, err, &red, xlat_ev_)) return false;
             if (red.active) {
                 peer_acc[n_peer_acc++] = dst;
                 for (size_t i = 0; i < pc.size(); ++i) {
@@ -442,11 +444,12 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             const int e = used[b0 + (size_t) q];
             uint8_t* dst = B.blobs + stride_ * (size_t) q;
             const core::ExpertTier::Source src = tier_->locate(tl, e);
+            const uint8_t* pin = src.pinned ? src.pinned : mirror_ptr(tl, e);
             if (src.dev) {
                 cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
                 ++n_stage_dev_;
-            } else if (src.pinned) {
-                cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
+            } else if (pin) {
+                cudaMemcpyAsync(dst, pin, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
                 ++n_stage_bus_;
             } else if (src.peer) {
                 ++n_stage_peer_;

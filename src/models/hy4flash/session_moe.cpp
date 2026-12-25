@@ -221,6 +221,10 @@ void Session::moe_head(int l, int R, bool prompt) {
         const ExpertLayer& el = m_.pack().experts[(size_t) l];
         mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
     }
+    if (prompt) {
+        if (!xlat_ev_) cudaEventCreateWithFlags(&xlat_ev_, cudaEventDisableTiming);
+        if (xlat_ev_) cudaEventRecord(xlat_ev_, stream_);
+    }
     const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
     if (prompt && q8_ok(wsdn, g_.n_ff_exp, E, R)) {
         namespace q8 = basalt::prefill::q8;

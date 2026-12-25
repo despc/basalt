@@ -79,6 +79,12 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         }
     }
     const bool ringed = total >= kRingRows && tier_ && !ring_;
+    if (ringed) {
+        open_prefill_mirror();
+        mirror_on_ = mirror_ready_.load(std::memory_order_acquire);
+    } else {
+        mirror_on_ = false;
+    }
     const int rcap = ringed ? ring_target_cap(want) : 0;
     // a bounded lend: the tier gives up only the slots the chunk's buffers and the ring need, and the rest keep their experts
     // (the ring stages those card to card, and the first turn after the prompt finds them); all of them when that is not enough

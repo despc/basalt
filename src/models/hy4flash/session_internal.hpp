@@ -409,7 +409,28 @@ private:
     std::vector<uint8_t> plan_away(int tl, const std::vector<int32_t>& by_off) const;
     void prepare_away(int tl, int R);
     void stage_away(int tl);
+    void open_prefill_mirror();
+    const uint8_t* mirror_ptr(int tl, int e) const {
+        if (!mirror_on_) return nullptr;
+        const size_t idx = (size_t) tl * (size_t) g_.n_expert + (size_t) e;
+        return idx < mirror_ptr_.size() ? mirror_ptr_[idx] : nullptr;
+    }
+    int8_t mirror_dest(int tl, int e) const {
+        if (!mirror_on_) return (int8_t) -1;
+        const size_t idx = (size_t) tl * (size_t) g_.n_expert + (size_t) e;
+        return idx < mirror_dest_.size() ? mirror_dest_[idx] : (int8_t) -1;
+    }
     std::vector<std::vector<uint8_t>> away_;
+    uint8_t* mirror_buf_ = nullptr;
+    std::vector<const uint8_t*> mirror_ptr_;
+    std::vector<int8_t> mirror_dest_;   // -1: stay on peer, 0: main card (RTX 5080), 1: fast peer (RTX 5070 Ti)
+    int mirror_fast_peer_ = -1;
+    bool mirror_tried_ = false;
+    bool mirror_on_ = false;
+    std::atomic<bool> mirror_ready_{false};
+    std::atomic<bool> mirror_stop_{false};
+    std::thread mirror_thr_;
+    cudaEvent_t xlat_ev_ = nullptr;
     int64_t n_stage_dev_ = 0, n_stage_bus_ = 0, n_stage_peer_ = 0, n_cpu_exp_ = 0;   // a prompt's staged experts by source, its CPU experts
     std::atomic<double> t_cpu_run_ms_{0};
     double t_cpu_wait_ms_ = 0, t_peer_wait_ms_ = 0, t_gpu_wait_ms_ = 0;

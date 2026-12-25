@@ -7,6 +7,8 @@ namespace basalt::models::hy4flash {
 
 Session::~Session() {
     const core::OnDevice on(m_.device());
+    mirror_stop_.store(true, std::memory_order_relaxed);
+    if (mirror_thr_.joinable()) mirror_thr_.join();
     settle_early();
     ring_join();
     drain_prefetch();
@@ -39,6 +41,7 @@ Session::~Session() {
             if (h_done_[i]) cudaEventDestroy(h_done_[i]);
         if (ids_ev_) cudaEventDestroy(ids_ev_);
         if (ids_done_) cudaEventDestroy(ids_done_);
+        if (xlat_ev_) cudaEventDestroy(xlat_ev_);
         if (eng_ev_) cudaEventDestroy(eng_ev_);
         if (ev_) cudaEventDestroy(ev_);
         if (ra_ev_) cudaEventDestroy(ra_ev_);
@@ -56,6 +59,7 @@ Session::~Session() {
     if (d_hist_) cudaFree(d_hist_);   // the sampler's buffers: card 1's while split (the head card is current at use)
     if (split_ && cs_[1].d_hist) cudaFree(cs_[1].d_hist);
     for (void* p : pinned_) cudaFreeHost(p);
+    if (mirror_buf_) cudaFreeHost(mirror_buf_);
     if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
     if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
     if (rope_pin_) cudaFreeHost(rope_pin_);

@@ -1,5 +1,8 @@
 // src/models/hy4flash/session_ring.cpp - Session expert ring and file reads, the CPU share and plan, share layers and the away staging, and the zero-copy checks.
 #include "models/hy4flash/session_internal.hpp"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace basalt::models::hy4flash {
 
@@ -181,23 +184,25 @@ bool Session::ring_copy(int tl) {
             continue;
         }
         uint8_t* dst = base + stride_ * (size_t) p;
-        if (src.pinned) {
+        const uint8_t* pin = src.pinned ? src.pinned : mirror_ptr(tl, e);
+        if (pin) {
             int n = 1;
             ptrdiff_t gap = 0;
             while (e + n < g_.n_expert && p + n < ring_cap_) {
                 if (gone(e + n)) break;
                 const core::ExpertTier::Source nx = tier_->locate(tl, e + n);
-                if (!nx.pinned) break;
-                const ptrdiff_t d = (const uint8_t*) nx.pinned - (const uint8_t*) src.pinned - (ptrdiff_t) (n - 1) * gap;
-                if (n == 1) gap = (const uint8_t*) nx.pinned - (const uint8_t*) src.pinned;
+                const uint8_t* nx_pin = nx.pinned ? nx.pinned : mirror_ptr(tl, e + n);
+                if (!nx_pin) break;
+                const ptrdiff_t d = (const uint8_t*) nx_pin - (const uint8_t*) pin - (ptrdiff_t) (n - 1) * gap;
+                if (n == 1) gap = (const uint8_t*) nx_pin - (const uint8_t*) pin;
                 else if (d != gap) break;
                 if (gap < (ptrdiff_t) el.blob_bytes) break;
                 ++n;
             }
             if (n > 1) {
-                cudaMemcpy2DAsync(dst, stride_, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_);
+                cudaMemcpy2DAsync(dst, stride_, pin, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_);
             } else {
-                cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
+                cudaMemcpyAsync(dst, pin, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
             }
             for (int j = 0; j < n; ++j) pos[(size_t) (e + j)] = p + j;
             e += n;
@@ -501,6 +506,136 @@ prefill::PeerShare::Layer Session::share_layer(int tl) const {
     return sl;
 }
 
+// Mirrors a slice of slow-peer (Volta sm_70) experts into pinned RAM so Blackwell GPUs (main + fast peer)
+// share their prefill load while decode keeps 100% VRAM residency on the peer cards.
+void Session::open_prefill_mirror() {
+    if (mirror_tried_ || !tier_ || !tier_->peer_split().on() || m_.fd() < 0) return;
+    mirror_tried_ = true;
+    const auto& ps = tier_->peers();
+    if (ps.size() < 2) return;
+    int fast_peer = -1;
+    std::vector<int> slow_peers;
+    for (size_t c = 0; c < ps.size(); ++c) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, ps[c]->device()) != cudaSuccess) continue;
+        if (major >= 10 && fast_peer < 0) fast_peer = (int) c;
+        else if (major < 10) slow_peers.push_back((int) c);
+    }
+    if (slow_peers.empty()) return;
+    // Check MemAvailable in /proc/meminfo; leave 14 GiB headroom for OS + conversation cache.
+    uint64_t avail_bytes = 0;
+    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail_bytes = kb * 1024ull;
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    constexpr uint64_t kHeadroom = 14ull << 30;
+    if (avail_bytes <= kHeadroom + (2ull << 30)) return;
+    const uint64_t budget = avail_bytes - kHeadroom;
+    const int NL = tier_n_c_, NE = g_.n_expert;
+    uint64_t per_exp_all_layers = 0;
+    for (int tl = 0; tl < NL; ++tl) per_exp_all_layers += m_.pack().experts[(size_t) (tl + tier_lo_c_)].blob_bytes;
+    if (per_exp_all_layers == 0) return;
+    // Target ~half of each slow peer's experts (up to 105 per slow peer) so all 4 GPUs finish prefill together.
+    int max_per_layer = (int) (budget / per_exp_all_layers);
+    const int target_cap = (int) slow_peers.size() * 105;
+    max_per_layer = std::min(max_per_layer, target_cap);
+    if (max_per_layer < 16) return;
+
+    // Pick experts from slow peers evenly across each slow peer, alternating destination between main (0) and fast_peer (1).
+    struct Pick { int tl, e; int8_t dest; uint64_t off, bytes; };
+    std::vector<Pick> picks;
+    picks.reserve((size_t) NL * (size_t) max_per_layer);
+    uint64_t total_bytes = 0;
+    for (int tl = 0; tl < NL; ++tl) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
+        const uint64_t base = m_.pack().experts_range.offset + el.offset;
+        const int per_slow = max_per_layer / (int) slow_peers.size();
+        std::vector<int> taken(ps.size(), 0);
+        int dest_toggle = 0;
+        for (int e = 0; e < NE; ++e) {
+            const int hc = tier_->home_card(tl, e);
+            if (hc < 0) continue;
+            bool is_slow = false;
+            for (int sc : slow_peers) if (sc == hc) { is_slow = true; break; }
+            if (!is_slow || taken[(size_t) hc] >= per_slow) continue;
+            ++taken[(size_t) hc];
+            const int8_t d = (fast_peer >= 0 && (dest_toggle++ & 1)) ? (int8_t) 1 : (int8_t) 0;
+            picks.push_back({tl, e, d, base + (uint64_t) e * el.blob_bytes, el.blob_bytes});
+            total_bytes += el.blob_bytes;
+        }
+    }
+    if (picks.empty()) return;
+    const int dev = m_.device();
+    const int fd = m_.fd();
+    mirror_fast_peer_ = fast_peer;
+    mirror_thr_ = std::thread([this, dev, fd, NL, NE, total_bytes, picks = std::move(picks)]() mutable {
+        cudaSetDevice(dev);
+        const double t0 = now_ms();
+        void* buf = nullptr;
+        if (cudaHostAlloc(&buf, total_bytes, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            return;
+        }
+        uint8_t* dst = static_cast<uint8_t*>(buf);
+        std::vector<uint64_t> offs(picks.size(), 0);
+        uint64_t pos = 0;
+        for (size_t i = 0; i < picks.size(); ++i) {
+            offs[i] = pos;
+            pos += picks[i].bytes;
+        }
+        std::atomic<bool> ok{true};
+        std::atomic<size_t> next{0};
+        const int n_thr = 4;
+        std::vector<std::thread> readers;
+        readers.reserve((size_t) n_thr);
+        for (int ti = 0; ti < n_thr; ++ti) {
+            readers.emplace_back([&] {
+                for (;;) {
+                    if (mirror_stop_.load(std::memory_order_relaxed) || !ok.load(std::memory_order_relaxed)) return;
+                    const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= picks.size()) return;
+                    const Pick& pk = picks[i];
+#ifndef _WIN32
+                    uint64_t done = 0;
+                    while (done < pk.bytes) {
+                        if (mirror_stop_.load(std::memory_order_relaxed)) { ok.store(false, std::memory_order_relaxed); return; }
+                        const ssize_t r = ::pread(fd, dst + offs[i] + done, pk.bytes - done, (off_t) (pk.off + done));
+                        if (r <= 0) { ok.store(false, std::memory_order_relaxed); return; }
+                        done += (uint64_t) r;
+                    }
+#else
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+#endif
+                }
+            });
+        }
+        for (auto& th : readers) th.join();
+        if (!ok.load(std::memory_order_relaxed) || mirror_stop_.load(std::memory_order_relaxed)) {
+            cudaFreeHost(buf);
+            return;
+        }
+        mirror_ptr_.assign((size_t) NL * (size_t) NE, nullptr);
+        mirror_dest_.assign((size_t) NL * (size_t) NE, (int8_t) -1);
+        for (size_t i = 0; i < picks.size(); ++i) {
+            const size_t idx = (size_t) picks[i].tl * (size_t) NE + (size_t) picks[i].e;
+            mirror_ptr_[idx] = dst + offs[i];
+            mirror_dest_[idx] = picks[i].dest;
+        }
+        mirror_buf_ = dst;
+        mirror_ready_.store(true, std::memory_order_release);
+        basalt::log::info("basalt hy4flash", "prefill RAM mirror: %d slow-peer experts/layer (%.2f GiB pinned) ready in %.0f ms (bg)",
+                          (int) (picks.size() / (size_t) NL), (double) total_bytes / 1073741824.0, now_ms() - t0);
+    });
+}
+
 std::vector<uint8_t> Session::away_of(int tl, const std::vector<int64_t>& rows, int tokens) const {
     const int NE = g_.n_expert;
     std::vector<uint8_t> away((size_t) NE, 0);
@@ -511,6 +646,17 @@ std::vector<uint8_t> Session::away_of(int tl, const std::vector<int64_t>& rows, 
     double main_bytes = 0;
     for (int e = NE - 1; e >= 0; --e) {
         if (rows[(size_t) e] == 0) continue;
+        const int8_t md = tokens >= kRingRows ? mirror_dest(tl, e) : (int8_t) -1;
+        if (md == 0) {   // mirrored to main card (RTX 5080)
+            main_rows += rows[(size_t) e];
+            main_bytes += (double) el.blob_bytes;
+            continue;
+        }
+        if (md == 1) {   // mirrored to fast peer (RTX 5070 Ti)
+            away[(size_t) e] = 1;
+            peer_rows += rows[(size_t) e];
+            continue;
+        }
         const core::ExpertTier::Source src = tier_->locate(tl, e);
         if (src.peer) {
             away[(size_t) e] = 1;
@@ -555,11 +701,12 @@ void Session::stage_away(int tl) {
         for (int e = 0; e < g_.n_expert; ++e) {
             if (!away_[(size_t) tl][(size_t) e]) continue;
             const core::ExpertTier::Source src = tier_->locate(tl, e);
-            int c = src.peer ? tier_->home_card(tl, e) : def_c;
+            const bool to_fast = mirror_fast_peer_ >= 0 && mirror_dest(tl, e) == 1 && mirror_ptr(tl, e) != nullptr;
+            int c = to_fast ? mirror_fast_peer_ : (src.peer ? tier_->home_card(tl, e) : def_c);
             if (c < 0 || (size_t) c >= nc) continue;
             prefill::PeerShare::Expert x1;
-            x1.blob = src.peer ? src.peer : src.pinned;
-            x1.on_peer = src.peer != nullptr;
+            x1.blob = to_fast ? mirror_ptr(tl, e) : (src.peer ? src.peer : src.pinned);
+            x1.on_peer = !to_fast && src.peer != nullptr;
             by_c[(size_t) c].push_back(x1);
         }
         const prefill::PeerShare::Layer sl = share_layer(tl);
