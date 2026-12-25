@@ -413,6 +413,10 @@ private:
     int64_t n_stage_dev_ = 0, n_stage_bus_ = 0, n_stage_peer_ = 0, n_cpu_exp_ = 0;   // a prompt's staged experts by source, its CPU experts
     std::atomic<double> t_cpu_run_ms_{0};
     double t_cpu_wait_ms_ = 0, t_peer_wait_ms_ = 0, t_gpu_wait_ms_ = 0;
+    double t_dec_win_ms_ = 0, t_dec_draft_ms_ = 0, t_dec_await_ms_ = 0, t_dec_arm_ms_ = 0, t_dec_join_wait_ms_ = 0;
+    double t_dec_peer_card_ms_[4] = {};
+    int64_t n_dec_peer_card_[4] = {};
+    int64_t n_dec_wins_ = 0;
     int64_t n_peer_rows_ = 0, n_cpu_rows_ = 0;   // a prompt's expert rows the second card and the CPU computed   // [tier layer] the experts the second card computes in this chunk (ringed)
     // session_engram.cpp
     void issue_engram_layer(size_t e);
@@ -632,10 +636,13 @@ private:
     std::string jerr_;
     // the group whose CPU and second-card share is still running (join_moe ends it)
     struct Pending {
+        static constexpr int kMaxPeers = 8;
         bool on = false, cpu = false, reading = false, peer_raised = false, joiner = false;
         int tl = 0;
         uint32_t word = 0;
-        core::PeerExperts* peer = nullptr;
+        core::PeerExperts* peers[kMaxPeers] = {};
+        int peer_cards[kMaxPeers] = {};
+        int n_peers = 0;
         // the tier, the stream and the doorbell the layer ran on, as they were at the dispatch: the joiner runs the body while
         // this thread may already have swapped to the other card (set_card trades them), and `pend_card_` binds its device
         core::ExpertTier* tier = nullptr;
@@ -648,7 +655,7 @@ private:
             on = cpu = reading = peer_raised = joiner = false;
             tl = 0;
             word = 0;
-            peer = nullptr;
+            n_peers = 0;
             tier = nullptr;
             stream = nullptr;
             words = nullptr;

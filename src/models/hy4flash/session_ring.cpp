@@ -545,10 +545,32 @@ void Session::prepare_away(int tl, int R) {
     away_[(size_t) tl] = away_of(tl, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R);
 }
 
-// The second card starts staging tier layer tl's planned experts (after the layer before it has run its share).
+// The second card(s) start staging tier layer tl's planned experts (after the layer before it has run its share).
 void Session::stage_away(int tl) {
-    prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
-    if (!share || (size_t) tl >= away_.size() || away_[(size_t) tl].empty()) return;
+    if (!tier_ || (size_t) tl >= away_.size() || away_[(size_t) tl].empty()) return;
+    if (tier_->peer_split().on()) {
+        const size_t nc = tier_->peers().size();
+        const int def_c = tier_->peer_card_index(tl);
+        std::vector<std::vector<prefill::PeerShare::Expert>> by_c(nc);
+        for (int e = 0; e < g_.n_expert; ++e) {
+            if (!away_[(size_t) tl][(size_t) e]) continue;
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
+            int c = src.peer ? tier_->home_card(tl, e) : def_c;
+            if (c < 0 || (size_t) c >= nc) continue;
+            prefill::PeerShare::Expert x1;
+            x1.blob = src.peer ? src.peer : src.pinned;
+            x1.on_peer = src.peer != nullptr;
+            by_c[(size_t) c].push_back(x1);
+        }
+        const prefill::PeerShare::Layer sl = share_layer(tl);
+        for (size_t c = 0; c < nc; ++c) {
+            prefill::PeerShare* sh = tier_->share_card(c);
+            if (sh && !by_c[c].empty()) sh->prepare(sl, by_c[c]);
+        }
+        return;
+    }
+    prefill::PeerShare* share = tier_->share_for(tl);
+    if (!share) return;
     std::vector<prefill::PeerShare::Expert> ex;
     for (int e = 0; e < g_.n_expert; ++e) {
         if (!away_[(size_t) tl][(size_t) e]) continue;

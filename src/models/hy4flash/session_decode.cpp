@@ -18,28 +18,47 @@ void Session::turn_report() {
         basalt::log::info("basalt hy4flash", "turn decode hits: first %d tokens %.1f%% (%lld lookups), later %.1f%% (%lld lookups)", kEarlyTokens,
                           early_l_ ? 100.0 * early_h_ / early_l_ : 0.0, (long long) early_l_, late_l_ ? 100.0 * late_h_ / late_l_ : 0.0,
                           (long long) late_l_);
+    if (n_dec_wins_ > 0) {
+        const double inv = 1.0 / (double) n_dec_wins_;
+        basalt::log::info("basalt hy4flash",
+                          "decode profile (%lld wins): win=%.2fms draft=%.2fms await_ids=%.2fms arm=%.2fms join_wait=%.2fms | "
+                          "peer_finish/call: c0=%.3fms(%lld) c1=%.3fms(%lld) c2=%.3fms(%lld)",
+                          (long long) n_dec_wins_, t_dec_win_ms_ * inv, t_dec_draft_ms_ * inv, t_dec_await_ms_ * inv,
+                          t_dec_arm_ms_ * inv, t_dec_join_wait_ms_ * inv,
+                          n_dec_peer_card_[0] ? t_dec_peer_card_ms_[0] / n_dec_peer_card_[0] : 0.0, (long long) n_dec_peer_card_[0],
+                          n_dec_peer_card_[1] ? t_dec_peer_card_ms_[1] / n_dec_peer_card_[1] : 0.0, (long long) n_dec_peer_card_[1],
+                          n_dec_peer_card_[2] ? t_dec_peer_card_ms_[2] / n_dec_peer_card_[2] : 0.0, (long long) n_dec_peer_card_[2]);
+    }
+    t_dec_win_ms_ = t_dec_draft_ms_ = t_dec_await_ms_ = t_dec_arm_ms_ = t_dec_join_wait_ms_ = 0;
+    for (int i = 0; i < 4; ++i) { t_dec_peer_card_ms_[i] = 0; n_dec_peer_card_[i] = 0; }
+    n_dec_wins_ = 0;
     turn_tokens_ = early_h_ = early_l_ = late_h_ = late_l_ = 0;
     if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    const double t0 = now_ms();
     const core::OnDevice on(m_.device());
     set_card(m_.head_card());   // DFLY HOOK: the drafter reads the caches of the head card's layers
     const model::Result r = dfly_.draft_begin(anchor, pos, n, cache_, stream_, rope_on_ ? text_rope(pos) : pos);   // [vision]
     early_window(anchor, pos);   // while the card runs the block
     set_card(0);
+    t_dec_draft_ms_ += now_ms() - t0;
     return r;
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {
+    const double t0 = now_ms();
     const core::OnDevice on(m_.device());
     set_card(m_.head_card());
     const model::Result r = dfly_.draft_end(ids, conf, max_n, n, stream_, need);
     set_card(0);
+    t_dec_draft_ms_ += now_ms() - t0;
     return r;
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    const double tw0 = now_ms();
     const core::OnDevice on(m_.device());
     if (r.n_tokens < 1) return {model::Status::Error, "hy4flash: an empty window"};
     std::string err;
@@ -79,6 +98,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (split_ && card_ != 0) cudaStreamSynchronize(cs_[0].stream);   // card 0's tail (idle by now) before the next call
     cells_valid_ = r.pos + r.n_tokens;
     turn_count(r.n_tokens);
+    t_dec_win_ms_ += now_ms() - tw0;
+    ++n_dec_wins_;
     return {};
 }
 

@@ -175,63 +175,87 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
         n_cpu_rows_ += (int64_t) cpu.pair.size();
     }
-    bool peer_running = false;
     struct PeerGuard {
-        prefill::PeerShare* share;
-        bool& running;
-        cudaStream_t st;
+        prefill::PeerShare* shares[Pending::kMaxPeers] = {};
+        int n = 0;
+        cudaStream_t st = nullptr;
         ~PeerGuard() {
-            if (running && share) {
-                std::string ignore;
-                share->join(st, ignore);
-                running = false;
+            for (int i = 0; i < n; ++i) {
+                if (shares[i]) {
+                    std::string ignore;
+                    shares[i]->join(st, ignore);
+                }
             }
+            n = 0;
         }
-    } peer_guard{share, peer_running, st};
-    const float* peer_acc = nullptr;
+    } peer_guard{{}, 0, st};
+    const float* peer_acc[Pending::kMaxPeers] = {};
+    int n_peer_acc = 0;
     if (!peer.empty()) {   // its rows after the main card's
         int64_t at = 0;
         for (int e : used) at += by_count(e);
-        std::vector<std::vector<int32_t>> tok(peer.size()), pair_idx(peer.size());
-        std::vector<prefill::PeerShare::Expert> ex;
-        ex.reserve(peer.size());
-        int64_t end = at;
-        for (size_t i = 0; i < peer.size(); ++i) {
-            const int e = peer[i];
-            const core::ExpertTier::Source src = tier_->locate(tl, e);
-            const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
-            tok[i].reserve((size_t) (i1 - i0));
-            pair_idx[i].reserve((size_t) (i1 - i0));
-            for (int32_t idx = i0; idx < i1; ++idx) {
-                const int32_t p = by_pairs_[(size_t) idx];
-                tok[i].push_back(p / K);
-                pair_idx[i].push_back(p);
-                map_h[(size_t) p] = (int32_t) end++;
+        const bool split_peers = tier_->peer_split().on();
+        const size_t nc = split_peers ? std::min<size_t>(tier_->peers().size(), Pending::kMaxPeers) : 1u;
+        const int def_c = tier_->peer_card_index(tl);
+        std::vector<std::vector<int>> peer_by_c(nc);
+        if (split_peers) {
+            for (int e : peer) {
+                const core::ExpertTier::Source src = tier_->locate(tl, e);
+                int c = src.peer ? tier_->home_card(tl, e) : def_c;
+                if (c < 0 || (size_t) c >= nc) c = 0;
+                peer_by_c[(size_t) c].push_back(e);
             }
-            prefill::PeerShare::Expert x1;
-            x1.blob = src.peer ? src.peer : src.pinned;
-            x1.on_peer = src.peer != nullptr;
-            x1.tok = tok[i].data();
-            x1.pair = pair_idx[i].data();
-            x1.n = (int) tok[i].size();
-            ex.push_back(x1);
+        } else {
+            peer_by_c[0] = peer;
         }
-        float* const dst = pair_rows_ + (size_t) at * L;
-        prefill::PeerShare::Reduce red;
-        red.w_main = rw_;
-        red.w_count = (int64_t) R * K;
-        red.acc_dst = dst;
-        if (!share->run(share_layer(tl), xlat_, R, ex, dst, st, err, &red)) return false;
-        if (red.active) {
-            peer_acc = dst;
-            for (size_t i = 0; i < peer.size(); ++i) {
-                const int e = peer[i];
+        const prefill::PeerShare::Layer sl = share_layer(tl);
+        int64_t cur = at;
+        for (size_t c = 0; c < nc; ++c) {
+            const std::vector<int>& pc = peer_by_c[c];
+            if (pc.empty()) continue;
+            prefill::PeerShare* sh = split_peers ? tier_->share_card(c) : share;
+            if (!sh) continue;
+            std::vector<std::vector<int32_t>> tok(pc.size()), pair_idx(pc.size());
+            std::vector<prefill::PeerShare::Expert> ex;
+            ex.reserve(pc.size());
+            const int64_t c_at = cur;
+            for (size_t i = 0; i < pc.size(); ++i) {
+                const int e = pc[i];
+                const core::ExpertTier::Source src = tier_->locate(tl, e);
                 const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
-                for (int32_t idx = i0; idx < i1; ++idx) map_h[(size_t) by_pairs_[(size_t) idx]] = -1;
+                tok[i].reserve((size_t) (i1 - i0));
+                pair_idx[i].reserve((size_t) (i1 - i0));
+                for (int32_t idx = i0; idx < i1; ++idx) {
+                    const int32_t p = by_pairs_[(size_t) idx];
+                    tok[i].push_back(p / K);
+                    pair_idx[i].push_back(p);
+                    map_h[(size_t) p] = (int32_t) cur++;
+                }
+                prefill::PeerShare::Expert x1;
+                x1.blob = src.peer ? src.peer : src.pinned;
+                x1.on_peer = src.peer != nullptr;
+                x1.tok = tok[i].data();
+                x1.pair = pair_idx[i].data();
+                x1.n = (int) tok[i].size();
+                ex.push_back(x1);
             }
+            float* const dst = pair_rows_ + (size_t) c_at * L;
+            prefill::PeerShare::Reduce red;
+            red.w_main = rw_;
+            red.w_count = (int64_t) R * K;
+            red.acc_dst = dst;
+            if (!sh->run(sl, xlat_, R, ex, dst, st, err, &red)) return false;
+            if (red.active) {
+                peer_acc[n_peer_acc++] = dst;
+                for (size_t i = 0; i < pc.size(); ++i) {
+                    const int e = pc[i];
+                    const int32_t i0 = by_off_[(size_t) e], i1 = by_off_[(size_t) e + 1];
+                    for (int32_t idx = i0; idx < i1; ++idx) map_h[(size_t) by_pairs_[(size_t) idx]] = -1;
+                }
+            }
+            peer_guard.shares[peer_guard.n++] = sh;
+            n_peer_rows_ += cur - c_at;
         }
-        peer_running = true;
-        n_peer_rows_ += end - at;
     }
     if (ringed && tl + 1 < tier_n_c_ && ring_layer_[(tl + 1) & 1] == tl + 1) stage_away(tl + 1);
     auto launch = [&](Stage& B, const uint8_t* blobs, const void* const* w_gu, const void* const* w_dn, int nb, int64_t rows,
@@ -469,9 +493,11 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
     const double t3 = now_ms();
     t_issue_ms_ += t3 - t2;
     const double tw0 = now_ms();
-    if (peer_running) {
-        peer_running = false;
-        if (!share->join(st, err)) return false;
+    if (peer_guard.n > 0) {
+        const int n = peer_guard.n;
+        peer_guard.n = 0;
+        for (int i = 0; i < n; ++i)
+            if (peer_guard.shares[i] && !peer_guard.shares[i]->join(st, err)) return false;
     }
     const double tw1 = now_ms();
     t_peer_wait_ms_ += tw1 - tw0;
@@ -489,7 +515,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         put_i32(pair_map_, map_h, n_pairs);
     }
     weighted_sum_tokens(pair_rows_, pair_map_, rw_, R, K, L, lat_out_, st);
-    if (peer_acc) bk::add_inplace(lat_out_, peer_acc, (int64_t) R * L, st);
+    for (int i = 0; i < n_peer_acc; ++i) bk::add_inplace(lat_out_, peer_acc[i], (int64_t) R * L, st);
     t_moe_ms_ += now_ms() - t1;
     return true;
 }
@@ -587,7 +613,11 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     cudaStream_t st = stream_;
     if (g0 > 0) publish(g0, G);
-    if (!join_moe(err)) return false;
+    {
+        const double tj0 = now_ms();
+        if (!join_moe(err)) return false;
+        t_dec_join_wait_ms_ += now_ms() - tj0;
+    }
     Pending& pd = pend_;
     pd.reset();
     pd.on = true;
@@ -600,15 +630,35 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     // router's ids; background promotion pieces for other layers are pumped behind mark_gap() after the sum so
     // copy_stream_ uses the inter-layer attention/head gap instead of contending with this layer's fetch_stream_.
     tier_->pump(tl, 0);
-    // the second card's share goes out while the head runs: its kernels wait on the card for the plan
-    core::PeerExperts* peer = tier_->peer_for(tl);
-    if (peer) {
+    // the second card(s)' share goes out while the head runs: its kernels wait on the card for the plan
+    const bool split_peers = tier_->peer_split().on();
+    if (split_peers) {
+        const double ta0 = now_ms();
+        kernels::NativeExpertLayout limited = lay;
+        limited.swiglu_limit = g_.clamp_exp[(size_t) l];
+        const auto& ps = tier_->peers();
+        for (size_t c = 0; c < ps.size() && pd.n_peers < Pending::kMaxPeers; ++c) {
+            if (!ps[c]->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
+            pd.peers[pd.n_peers] = ps[c].get();
+            pd.peer_cards[pd.n_peers] = (int) c;
+            ++pd.n_peers;
+        }
+        t_dec_arm_ms_ += now_ms() - ta0;
+    } else if (core::PeerExperts* peer = tier_->peer_for(tl)) {
+        const double ta0 = now_ms();
         kernels::NativeExpertLayout limited = lay;
         limited.swiglu_limit = g_.clamp_exp[(size_t) l];
         if (!peer->arm(limited, h_x_, G, K, core::policy::peer_groups(G), err)) return false;
-        pd.peer = peer;
+        pd.peers[0] = peer;
+        pd.peer_cards[0] = tier_->peer_card_index(tl);
+        pd.n_peers = 1;
+        t_dec_arm_ms_ += now_ms() - ta0;
     }
-    if (!await_ids(err)) return false;
+    {
+        const double tw0 = now_ms();
+        if (!await_ids(err)) return false;
+        t_dec_await_ms_ += now_ms() - tw0;
+    }
     // the window's distinct experts in the order they first appear, each with its entries in row order (start: their
     // ranges, CSR); -1 is an entry --route-tail-skip dropped (no rows)
     int32_t uniq[core::ExpertTier::kMaxK];
@@ -649,11 +699,19 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     core::ExpertTier::Lookup& lk = pd.lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
     const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk);
-    // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
-    if (peer) {
-        int32_t kind[kLookupK] = {};
-        for (int r = 0; r < G * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
-        if (!peer->raise(tl, h_ids_, kind, err)) return false;
+    // the second card(s)' plan first: its share waits for it, and its rows are the last of the cards' to land
+    if (pd.n_peers > 0) {
+        const int fetch_c = tier_->peer_card_index(tl);
+        for (int pi = 0; pi < pd.n_peers; ++pi) {
+            int32_t kind[kLookupK] = {};
+            const int c = pd.peer_cards[pi];
+            for (int r = 0; r < G * K; ++r) {
+                if (!lk.peer[uidx[r]]) kind[r] = 0;
+                else if (lk.fetched[uidx[r]]) kind[r] = (c == fetch_c) ? 3 : 0;
+                else kind[r] = (!split_peers || tier_->home_card(tl, h_ids_[r]) == c) ? 2 : 0;
+            }
+            if (!pd.peers[pi]->raise(tl, h_ids_, kind, err)) return false;
+        }
         pd.peer_raised = true;
     }
     bool on_peer = false;
@@ -711,8 +769,9 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         launch(ex_plan2_, ng, ne);
         tier_->release_fetch(st);
     }
-    // the second card's fetched experts run once their copies land, long after these launches
-    if (peer && !peer->run_fetched(err)) return false;
+    // the second card(s)' fetched experts run once their copies land, long after these launches
+    for (int pi = 0; pi < pd.n_peers; ++pi)
+        if (!pd.peers[pi]->run_fetched(err)) return false;
     if (pd.word) wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st);
     const float* const* rows = (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
     weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);

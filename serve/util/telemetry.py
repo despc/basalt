@@ -9,6 +9,7 @@ import collections
 import ctypes
 import os
 import platform
+import subprocess
 import sys
 import threading
 import time
@@ -203,9 +204,154 @@ THROTTLE_REASONS = ((0x4, "power cap"), (0x8, "hardware slowdown"), (0x10, "sync
                     (0x40, "hardware thermal"), (0x80, "power brake"))
 
 
+# ------------------------------------------------------------------------------------------------ V100 dual-stack NVML
+_V100_SMI = "/opt/nvidia-v100/nvidia-smi"
+_V100_LIB_DIR = "/opt/nvidia-v100/lib"
+_V100_REDIRECT = "/opt/nvidia-v100/lib/nvidia_v100_redirect.so"
+_V100_QUERY = (
+    "index,name,pci.bus_id,utilization.gpu,memory.used,memory.total,"
+    "temperature.gpu,power.draw,power.limit,clocks.sm,clocks.mem,"
+    "pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current"
+)
+
+
+def _sys_nvml_count() -> int:
+    lib = _load_nvml()
+    if lib is None:
+        return 0
+    count = ctypes.c_uint()
+    try:
+        fn = getattr(lib, "nvmlDeviceGetCount_v2", None) or lib.nvmlDeviceGetCount
+        return int(count.value) if fn(ctypes.byref(count)) == 0 else 0
+    except (AttributeError, OSError):
+        return 0
+
+
+def _p_int(s: str):
+    try:
+        return int(float(s))
+    except (ValueError, TypeError):
+        return None
+
+
+def _p_float(s: str):
+    try:
+        return float(s)
+    except (ValueError, TypeError):
+        return None
+
+
+class _V100Pool:
+    """Polls secondary dual-stack Volta GPUs via /opt/nvidia-v100/nvidia-smi (cached ~0.8s across cards)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._rows: list[dict] = []
+        self._ts = 0.0
+        self._avail = os.path.isfile(_V100_SMI) and os.path.isfile(_V100_REDIRECT)
+
+    def _poll_locked(self) -> list[dict]:
+        if not self._avail:
+            return []
+        now = time.monotonic()
+        if self._rows and now - self._ts < 0.8:
+            return self._rows
+        env = dict(os.environ)
+        env["LD_PRELOAD"] = _V100_REDIRECT
+        prev_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{_V100_LIB_DIR}:{prev_ld}" if prev_ld else _V100_LIB_DIR
+        try:
+            cp = subprocess.run(
+                [_V100_SMI, f"--query-gpu={_V100_QUERY}", "--format=csv,noheader,nounits"],
+                env=env, capture_output=True, text=True, timeout=2.0, check=False,
+            )
+            if cp.returncode != 0:
+                return self._rows
+            rows = []
+            for line in cp.stdout.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 14:
+                    continue
+                bus = parts[2].lower()
+                if len(bus) == 16 and bus.startswith("0000"):
+                    bus = bus[4:]
+                mem_u = _p_float(parts[4])
+                mem_t = _p_float(parts[5])
+                rows.append({
+                    "name": parts[1],
+                    "bus": bus,
+                    "read": {
+                        "util": _p_int(parts[3]),
+                        "mem_used": int(mem_u * 1048576) if mem_u is not None else None,
+                        "mem_total": int(mem_t * 1048576) if mem_t is not None else None,
+                        "temp": _p_int(parts[6]),
+                        "power": _p_float(parts[7]),
+                        "power_limit": _p_float(parts[8]),
+                        "sm_clock": _p_int(parts[9]),
+                        "mem_clock": _p_int(parts[10]),
+                        "pcie_gen": _p_int(parts[11]),
+                        "pcie_gen_max": _p_int(parts[12]),
+                        "pcie_width": _p_int(parts[13]),
+                        "pcie_rx_mb": None,
+                        "pcie_tx_mb": None,
+                        "throttle": "",
+                    },
+                })
+            self._rows = rows
+            self._ts = now
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return self._rows
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._poll_locked())
+
+    def get(self, local_idx: int) -> dict | None:
+        with self._lock:
+            rows = self._poll_locked()
+            return rows[local_idx] if 0 <= local_idx < len(rows) else None
+
+
+_v100_pool = _V100Pool()
+
+
+class _V100Card:
+    def __init__(self, local_idx: int):
+        self._idx = local_idx
+        self._meta = _v100_pool.get(local_idx)
+
+    def ok(self):
+        return self._meta is not None
+
+    def name(self):
+        return self._meta["name"] if self._meta else None
+
+    def bus_id(self):
+        return self._meta["bus"] if self._meta else None
+
+    def driver_version(self):
+        return None
+
+    def cuda_version(self):
+        return None
+
+    def read(self):
+        row = _v100_pool.get(self._idx)
+        return dict(row["read"]) if row else {}
+
+
 def gpu_reader(index=0):
-    """The card's readings, from NVML."""
-    return _Nvml(index)
+    """The card's readings, from NVML (or dual-stack V100 NVML for indices past the primary stack)."""
+    card = _Nvml(index)
+    if card.ok():
+        return card
+    base = _sys_nvml_count()
+    if index >= base:
+        vcard = _V100Card(index - base)
+        if vcard.ok():
+            return vcard
+    return card
 
 
 def machine_cards(factory=gpu_reader) -> list[dict]:
@@ -213,13 +359,10 @@ def machine_cards(factory=gpu_reader) -> list[dict]:
     CUDA_VISIBLE_DEVICES when the server was started with it. [] when they are not known."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is None:
-        lib, count = _load_nvml(), ctypes.c_uint()
-        try:
-            if lib is None or (getattr(lib, "nvmlDeviceGetCount_v2", None) or lib.nvmlDeviceGetCount)(ctypes.byref(count)) != 0:
-                return []
-        except (AttributeError, OSError):
+        total_cards = _sys_nvml_count() + _v100_pool.count()
+        if total_cards <= 0:
             return []
-        numbers = list(range(count.value))
+        numbers = list(range(total_cards))
     elif all(x.strip().isascii() and x.strip().isdigit() for x in visible.split(",")):
         numbers = [int(x) for x in visible.split(",")]
     else:                                               # none, or named by UUID

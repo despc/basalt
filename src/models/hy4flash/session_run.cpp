@@ -19,8 +19,19 @@ bool Session::join_body(std::string& err) {
         tier.promote(pd.tl, pd.lk);
     }
     std::string pe;
-    if (pd.peer && pd.peer_raised && !pd.peer->finish(nullptr, pe)) ok = false;
-    if (pd.peer && !pd.peer_raised) pd.peer->raise(0, nullptr, nullptr, pe);
+    for (int pi = 0; pi < pd.n_peers; ++pi) {
+        if (pd.peer_raised) {
+            const double tp0 = now_ms();
+            if (!pd.peers[pi]->finish(nullptr, pe)) ok = false;
+            const int ci = pd.peer_cards[pi];
+            if (ci >= 0 && ci < 4) {
+                t_dec_peer_card_ms_[ci] += now_ms() - tp0;
+                ++n_dec_peer_card_[ci];
+            }
+        } else {
+            pd.peers[pi]->raise(0, nullptr, nullptr, pe);
+        }
+    }
     if (!pe.empty() && err.empty()) err = pe;
     if (pd.word) {
         std::atomic_thread_fence(std::memory_order_release);   // the rows before the word

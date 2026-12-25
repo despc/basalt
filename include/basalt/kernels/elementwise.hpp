@@ -124,6 +124,9 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 /// The caller must ensure `tok[0..rows_n)` has no duplicates so writes need no atomics.
 void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, const float* w, const int32_t* pair,
                          int64_t rows_n, int64_t width, void* stream);
+/// Same as `accum_weighted_rows`, using FP32 atomicAdd so multiple experts in one launch can accumulate in a single kernel.
+void accum_weighted_rows_atomic(float* acc, const float* rows, const int32_t* tok, const float* w, const int32_t* pair,
+                                int64_t rows_n, int64_t width, void* stream);
 
 /// The doorbell's payload and its ring in ONE kernel.  Copies `x` (n floats), `ids` and `weights`
 /// (k each) into the mapped host regions, fences, and increments the mapped sequence number - replacing three

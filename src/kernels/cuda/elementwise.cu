@@ -384,6 +384,35 @@ void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, cons
     check_launch("accum_weighted_rows");
 }
 
+__global__ void accum_weighted_rows_atomic_kernel(float* __restrict__ acc, const float4* __restrict__ rows,
+                                                  const int32_t* __restrict__ tok, const float* __restrict__ w,
+                                                  const int32_t* __restrict__ pair, int64_t rows_n, int64_t width4) {
+    const int64_t c4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t r = (int64_t) blockIdx.y;
+    if (r >= rows_n || c4 >= width4) return;
+    const float wt = w[pair[r]];
+    const float4 v = rows[r * width4 + c4];
+    float* dst = acc + ((int64_t) tok[r] * width4 + c4) * 4;
+    atomicAdd(dst + 0, wt * v.x);
+    atomicAdd(dst + 1, wt * v.y);
+    atomicAdd(dst + 2, wt * v.z);
+    atomicAdd(dst + 3, wt * v.w);
+}
+
+void accum_weighted_rows_atomic(float* acc, const float* rows, const int32_t* tok, const float* w, const int32_t* pair,
+                                int64_t rows_n, int64_t width, void* stream) {
+    if (rows_n <= 0 || width <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) acc & 15) != 0 || ((uintptr_t) rows & 15) != 0) {
+        basalt::log::error("basalt", "accum_weighted_rows_atomic: width must be a multiple of 4 and buffers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t width4 = width / 4;
+    accum_weighted_rows_atomic_kernel<<<dim3((unsigned) ((width4 + 255) / 256), (unsigned) rows_n), 256, 0,
+                                        (cudaStream_t) stream>>>(
+        acc, (const float4*) rows, tok, w, pair, rows_n, width4);
+    check_launch("accum_weighted_rows_atomic");
+}
+
 __global__ void copy_2d_to_mapped_kernel(float4* __restrict__ dst, const float4* __restrict__ src,
                                          int64_t dst_ld4, int64_t cols4, int64_t total_f4) {
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;

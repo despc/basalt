@@ -436,6 +436,10 @@ public:
     prefill::PeerShare* share_for(int layer) const {
         return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
     }
+    /// Prompt share opened on peer card index `card`, or null.
+    prefill::PeerShare* share_card(size_t card) const {
+        return card < shares_.size() ? shares_[card].get() : nullptr;
+    }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();
     /// Of a prompt layer's experts in pinned RAM (`ram_rows`, in the order the second card takes them), how many the second

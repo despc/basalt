@@ -148,6 +148,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.range = pack_.experts_range;
     if (cards() == 1) {
         s.gpus = gpus_;
+        s.peer_split = gpus_.cards.size() > 2;   // with several second cards, each holds a share of every layer
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
         s.gpus.mode = program::GpuMode::One;
         s.gpus.cards.push_back({});

@@ -687,15 +687,14 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 m.products(L, lv, sb, b, /*wait_out=*/!use_reduce, ps);
                 m.note_err(cudaGetLastError());
                 if (use_reduce) {
-                    for (int q = 0; q < l.n; ++q) {
-                        const int32_t er0 = bounds[l.b0 + q], er1 = bounds[l.b0 + q + 1];
-                        if (er1 > er0) {
-                            kernels::accum_weighted_rows(m.d_acc, m.out[0] + (size_t) er0 * (size_t) d.n_embd,
-                                                         m.tok_dev + l.r0 + er0, m.w_dev, m.pair_dev + l.r0 + er0,
-                                                         er1 - er0, d.n_embd, ps);
-                            m.note_err(cudaGetLastError());
-                        }
+                    if (l.n == 1) {
+                        kernels::accum_weighted_rows(m.d_acc, m.out[0], m.tok_dev + l.r0, m.w_dev,
+                                                     m.pair_dev + l.r0, l.rows, d.n_embd, ps);
+                    } else if (l.rows > 0) {
+                        kernels::accum_weighted_rows_atomic(m.d_acc, m.out[0], m.tok_dev + l.r0, m.w_dev,
+                                                            m.pair_dev + l.r0, l.rows, d.n_embd, ps);
                     }
+                    m.note_err(cudaGetLastError());
                     m.flush_stream(ps);
                 } else {
                     m.note_err(cudaEventRecord(m.ev_done[b], ps));
