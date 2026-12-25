@@ -348,6 +348,13 @@ int64_t PeerExperts::mark_in() {
 
 void PeerExperts::copies_after(cudaEvent_t ev) {
     On on(device_);
+#ifdef BASALT_MIXED_CUDA
+    // Under dual-CUDA, a cross-stack cudaStreamWaitEvent falls back to host cudaEventSynchronize(ev),
+    // which deadlocks when `ev` sits behind an active doorbell kernel on the main Blackwell GPU.
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess && major < 10)
+        return;
+#endif
     cudaStreamWaitEvent(refill_, ev, 0);
 }
 

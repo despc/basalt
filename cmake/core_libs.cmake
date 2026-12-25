@@ -129,6 +129,7 @@ if(BASALT_VOLTA_PEER_FLAGS)
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu
     src/kernels/cuda/elementwise.cu
+    src/models/hy4flash/kernels/ops.cu
     APPEND PROPERTY COMPILE_OPTIONS ${BASALT_VOLTA_PEER_FLAGS})
 endif()
 
