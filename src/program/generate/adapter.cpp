@@ -413,7 +413,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
-    const std::string key = profile_key(model_file.meta());
+    const std::string key = adapter.profile_key_override(model_file.meta(), profile_key(model_file.meta()));
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;
         for (const std::string& name : adapter.shipped_profiles(key)) {
