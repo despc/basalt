@@ -51,7 +51,8 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     const double t0 = now_ms();
     const core::OnDevice on(m_.device());
     set_card(m_.head_card());
-    const model::Result r = dfly_.draft_end(ids, conf, max_n, n, stream_, need);
+    const bool sampled_chance = warm_routes_ && !sampling_.greedy && sampling_.temperature > 0.f;
+    const model::Result r = dfly_.draft_end(ids, conf, max_n, n, stream_, need, sampled_chance);
     set_card(0);
     t_dec_draft_ms_ += now_ms() - t0;
     return r;

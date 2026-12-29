@@ -1,6 +1,8 @@
 """Synthetic BF16 hy_v4_flash conversions: Q6_K and NVFP4 routed experts, the Q8_0 and
 Q6_K projections, the head, the E4M3 Engram table and its error figures, the float tensors as stored, the sections and meta,
 the tokenizer check, and `--verify` on the result (it must catch a flipped byte in every rounded section)."""
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -208,10 +210,20 @@ class Hy4FlashBf16Test(unittest.TestCase):
         pack = ModelFile(str(out))
         for section in ("experts", "experts.layout", "dense", "gguf", "engram"):
             self.assertEqual(pack.read(section), reference.read(section), section)
-        self.assertTrue(verify_pack.verify(str(out), str(backbone), 2, hf_dir=self.hf))
+        self.assertEqual(verify_pack._main([str(out), "--gguf", str(backbone), "--workers", "2", "--hf-dir", str(self.hf)]), 0)
+        # The Engram table alone may come from the checkpoint, and a split GGUF's first shard may hold only the metadata.
+        tableless, first, second = GGUFWriter(), GGUFWriter(), GGUFWriter()
+        tableless.metadata, tableless.tensors = g.metadata, [t for t in g.tensors if t.name != H.ENGRAM_TENSOR]
+        tableless = tableless.write(self.t / "Hy4.1-flash-tableless.gguf")
+        first.metadata, second.tensors = dict(g.metadata), g.tensors
+        for i, shard in enumerate((first, second)):
+            for key, value in (("no", i), ("count", 2), ("tensors.count", len(g.tensors))):
+                shard.add("split." + key, value, "u32")
+        first = first.write(self.t / "Hy4.1-flash-BF16-00001-of-00002.gguf")
+        second.write(self.t / "Hy4.1-flash-BF16-00002-of-00002.gguf")
         # Hy4.1 chooses K-quant experts without a quantization flag, for both checkpoint and full GGUF inputs. The Q5_K
         # layers default only for the real layer set, so this two-layer model stays Q6_K.
-        for src in (backbone, full):
+        for src in (backbone, full, tableless, first):
             dest = self.t / (src.stem + ".basalt")
             argv = ["convert.py", "--gguf", str(src), "--hf-dir", str(self.hf), "--mmproj", str(self.mmproj),
                     "--out", str(dest), "--workers", "2", "--dfly", str(self.dfly)]
@@ -239,8 +251,10 @@ class Hy4FlashBf16Test(unittest.TestCase):
         q6, q5 = 3 * 512 * 210, 3 * 512 * 176
         for layers, name, want in (("2", "Q6_K-Q5_K", [(1, 14, 0, q6), (2, 13, N_EXPERT * q6, q5)]),
                                    ("1-2", "Q5_K", [(1, 13, 0, q5), (2, 13, N_EXPERT * q5, q5)])):
-            dest = self.t / f"q5k-{layers}.basalt"
-            convert.convert_bf16(self.args(gguf=[str(full)], out=str(dest), nvfp4=False, experts_q5k=layers))
+            dest, log = self.t / f"q5k-{layers}.basalt", io.StringIO()
+            with contextlib.redirect_stdout(log):
+                convert.convert_bf16(self.args(gguf=[str(full)], out=str(dest), nvfp4=False, experts_q5k=layers))
+            self.assertIn("routed experts: " + ("Q6_K, Q5_K in layers 2\n" if layers == "2" else "Q5_K\n"), log.getvalue())
             result = ModelFile(str(dest))
             self.assertTrue(json.loads(result.read("meta"))["name"].endswith(" " + name))
             self.assertEqual(result.read("experts.layout").decode().splitlines()[1:],
@@ -251,8 +265,10 @@ class Hy4FlashBf16Test(unittest.TestCase):
             self.assertEqual(got[-N_EXPERT * q5:], b"".join(
                 S.q5_k(bf16_to_f32(matrix[e].tobytes())) for e in range(N_EXPERT) for matrix in mats))
             self.assertTrue(verify_pack.verify(str(dest), str(full), 2, hf_dir=self.hf))
-        with self.assertRaisesRegex(SystemExit, r"layers \[7\] have no routed experts"):
-            convert.convert_bf16(self.args(gguf=[str(full)], out=str(self.t / "no.basalt"), nvfp4=False, experts_q5k="7"))
+        for layers, why in (("7", r"layers \[7\] have no routed experts"), ("2-1", "'2-1' is neither"), ("all", "'all' is neither"),
+                            ("", "names no layer"), (",", "names no layer")):
+            with self.assertRaisesRegex(SystemExit, why):
+                convert.convert_bf16(self.args(gguf=[str(full)], out=str(self.t / "no.basalt"), nvfp4=False, experts_q5k=layers))
         with self.assertRaisesRegex(S.ConvertError, "supply .*--hf-dir"):
             verify_pack.verify(str(out), str(backbone), 2)
         expected = table.read_bytes()

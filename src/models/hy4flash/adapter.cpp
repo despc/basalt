@@ -97,7 +97,7 @@ public:
         if (base_key != "hy4flash-42x512") return base_key;
         const core::Json* hc = meta.get("hf_config");
         const core::Json* rank = hc ? hc->get("dfly_logit_correction_rank") : nullptr;
-        if (rank && rank->type == core::Json::Type::Int && !rank->neg && rank->u64() == 128) return "hy41flash-42x512";
+        if (rank && rank->is_number() && rank->i64() == 128) return "hy41flash-42x512";
         return base_key;
     }
 

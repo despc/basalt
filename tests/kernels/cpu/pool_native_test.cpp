@@ -7,7 +7,8 @@
 // quantization, the down rows).  The check runs the formats of the i-quant and NVFP4 packs on random blobs, 1 to 130
 // experts (more than the pool's buffers too), 1 to 8 tokens per expert, at several active worker counts, with a
 // pause longer than the workers' spin in the middle, and fails on the first differing word or untouched output.
-// `--bench` prints the time and rate of one layer of 15 experts.
+// The trellis packs (EXL3, STQ PAIR1, and layers that mix them) have a check of their own in pool_native_trellis.inc.
+// `--bench` prints the time and rate of one layer of 15 experts, and of PAIR1 layers of 1 to 6 experts.
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -17,16 +18,21 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/platform/clock.hpp"
+#include "../../platform/guard_pages.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace cpu = basalt::kernels::cpu;
@@ -133,6 +139,8 @@ void serial_expert(const Format& fm, const uint8_t* blob, int nt, float* const* 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+#include "pool_native_trellis.inc"
 
 }  // namespace
 
@@ -268,6 +276,7 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
+    bad += trellis_pool_check(W);
 
     // Bounds checks in native_fmt and expert_layout_load_text, Q2_0 null-act fallback, and Q2_0 swiglu_limit parity.
     {
@@ -695,6 +704,82 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Exercise both sides of the 16-bit batch limit and a partial third batch.
+    {
+        for (int n_tasks : {0, 1, 2, 17, 1000, 65534, 65535, 65536, 70000, 131071}) {
+            std::vector<int> hits((size_t) n_tasks, 0);
+            pool.parallel_for(
+                n_tasks,
+                [](void* p, int i) {
+                    auto* h = (int*) p;
+                    h[i] += 1;
+                },
+                hits.data());
+            for (int i = 0; i < n_tasks; ++i) {
+                if (hits[(size_t) i] != 1) {
+                    std::printf("FAIL: parallel_for(n=%d) idx=%d count=%d\n", n_tasks, i, hits[(size_t) i]);
+                    ++bad;
+                    break;
+                }
+            }
+        }
+        const int prev_active = pool.active_workers();
+        pool.set_active_workers(1);
+        std::vector<int> one_hits(64, 0);
+        pool.parallel_for(
+            64,
+            [](void* p, int i) {
+                auto* h = (int*) p;
+                h[i] = i + 1;
+            },
+            one_hits.data());
+        pool.set_active_workers(prev_active);
+        for (int i = 0; i < 64; ++i) {
+            if (one_hits[(size_t) i] != i + 1) {
+                std::printf("FAIL: parallel_for(active=1) idx=%d got=%d\n", i, one_hits[(size_t) i]);
+                ++bad;
+                break;
+            }
+        }
+        // Parallel native_quant_act matches serial native_quant_act bit-for-bit across non-zero tokens.
+        for (const Format& fm : formats) {
+            constexpr int kToks = 161;
+            static constexpr int kChunk = 16;
+            const cpu::NativeFmt& qf = fm.f;
+            std::vector<float> qx((size_t) kToks * (size_t) H);
+            for (size_t i = 0; i < qx.size(); ++i) qx[i] = (float) ((int) (i % 257) - 128) * 0.01f + 0.005f;
+            std::vector<uint8_t> ref_act((size_t) kToks * cpu::kNativeActBytes, 0);
+            std::vector<uint8_t> par_act((size_t) kToks * cpu::kNativeActBytes, 0);
+            for (int i = 0; i < kToks; ++i) {
+                cpu::native_quant_act(qf, qx.data() + (size_t) i * (size_t) H,
+                                      ref_act.data() + (size_t) i * cpu::kNativeActBytes);
+            }
+            struct QParCtx {
+                const cpu::NativeFmt* f;
+                const float* x;
+                uint8_t* dst;
+                int h;
+                int n;
+            } qctx{&qf, qx.data(), par_act.data(), H, kToks};
+            pool.parallel_for(
+                (kToks + kChunk - 1) / kChunk,
+                [](void* p, int c) {
+                    const auto* q = (const QParCtx*) p;
+                    const int i0 = c * kChunk;
+                    const int i1 = std::min(q->n, i0 + kChunk);
+                    for (int i = i0; i < i1; ++i) {
+                        cpu::native_quant_act(*q->f, q->x + (size_t) i * (size_t) q->h,
+                                              q->dst + (size_t) i * cpu::kNativeActBytes);
+                    }
+                },
+                &qctx);
+            if (std::memcmp(ref_act.data(), par_act.data(), ref_act.size()) != 0) {
+                std::printf("FAIL: parallel_for native_quant_act mismatch vs serial (%d/%d)\n", fm.gu, fm.d);
+                ++bad;
+            }
+        }
+    }
+
     if (bench) {   // a decode layer (15 experts x 2 tokens) and a prompt-sized one (96 x 8), experts far apart in memory
         for (const Format& fm : formats) {
             for (auto shape : {std::pair<int, int>{15, 2}, {96, 8}}) {
@@ -723,6 +808,7 @@ int main(int argc, char** argv) {
                             pool.workers(), med, (double) n * (double) fm.f.bytes / (med * 1e3));
             }
         }
+        trellis_pool_bench(pool);
     }
     return bad == 0 ? 0 : 1;
 }

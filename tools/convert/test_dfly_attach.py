@@ -77,6 +77,20 @@ class DflyAttachTest(unittest.TestCase):
         rec = dfly_attach.dfly_record(self.st, {"text_config": {}, **CONFIG["text_config"]})
         self.assertEqual((rec["layers"], rec["mask_token_id"], rec["target_index_layers"]), (2, 7, [3, 5]))
 
+    def test_hf_dir_leaves_the_original_dfly2_to_the_packs_own_config(self):
+        write_safetensors(self.st, self.names)
+        args = self.args(hf_dir=str(self.t))
+        for fields in ({"dfly_mtp_fusion": "fuse012"}, {"dfly_enable_logit_correction": True, "dfly_has_own_lm_head": False}):
+            (self.t / "config.json").write_text(json.dumps({**CONFIG["text_config"], **fields}))
+            with self.subTest(fields=fields), self.assertRaisesRegex(SystemExit, "shared-head|disagree"):
+                dfly_attach.add_dfly(args)
+        self.assertFalse((self.t / "undo").exists())
+        (self.t / "config.json").write_text(json.dumps(CONFIG))
+        dfly_attach.add_dfly(args, convert.source_record)
+        meta = json.loads(ModelFile(str(self.pack)).read("meta"))
+        self.assertEqual(meta["dfly2"], dfly_attach.dfly_record(self.st, CONFIG))
+        self.assertEqual([s["path"] for s in meta["sources"]], [self.st.name])
+
     def test_incomplete_dfly21_is_refused_before_reading_the_shard(self):
         for fields in ({"dfly_mtp_fusion": "fuse012"}, {"dfly_enable_logit_correction": True}):
             with self.subTest(fields=fields), self.assertRaisesRegex(SystemExit, "DFly2.1.*without --dfly"):
@@ -107,7 +121,14 @@ class DflyAttachTest(unittest.TestCase):
                 f.write(struct.pack("<Q", len(data)) + data)
                 f.truncate(f.tell() + offset)
 
+        write_safetensors(self.st, self.names)
+        with self.assertRaisesRegex(SystemExit, "DFly2.1.*hidden_correction.*DFly2 shard"):
+            dfly_attach.dfly_record(self.st, cfg)
         write()
+        before = self.pack.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "DFly2 .*logit_correction.*DFly2.1 shard"):
+            dfly_attach.add_dfly(self.args())
+        self.assertEqual(self.pack.read_bytes(), before)
         rec = dfly_attach.dfly_record(self.st, cfg)
         self.assertEqual((rec["logit_correction_rank"], rec["vocab_size"], len(rec["tensors"])), (128, 120832, 91))
         # The INT4 target's original drafter has a separate head. An explicit matching

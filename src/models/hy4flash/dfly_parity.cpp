@@ -588,7 +588,7 @@ void test_block(bool lc) {
             std::vector<float> v((size_t) s.elems());
             const bool sink = s.name.find("sink") != std::string::npos, gate = s.name.find("gate") != std::string::npos || s.name.find("confidence") != std::string::npos;
             for (float& x : v) x = sink ? gauss(1.f) : gate ? gauss(0.3f) : 1.f + gauss(0.1f);
-            // Keep the sigmoid in its active range. The released 3200-wide head has L2 norm 0.47.
+            // Keep the sigmoid in its active range: weights of L2 norm near 1.
             if (lc && s.name == "confidence_head.proj.weight")
                 for (float& x : v) x /= 0.3f * std::sqrt((float) v.size());
             basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
@@ -696,6 +696,16 @@ void test_block(bool lc) {
             CHECK(std::equal(ids, ids + n - 1, ids2) && std::memcmp(conf, conf2, sizeof(float) * (size_t) n) == 0);
         }
 
+        if (lc) {
+            CHECK(run->begin(anchor, pos, n, *tap, 0, caches.data(), st, err));
+            int32_t ids2[kDflyMaxDrafts];
+            float conf2[kDflyMaxDrafts];
+            int made2 = 0;
+            const auto all = [](const float*, int) { return true; };
+            CHECK(run->finish(ids2, conf2, made2, st, err, {}, all, true) && made2 == n);
+            CHECK(std::equal(ids, ids + n, ids2));
+            for (int j = 0; j < n; ++j) CHECK(conf2[j] > 0.f && conf2[j] < 1.f);
+        }
         // the reference: the same equations in double
         const int R = lc ? n : n + 1;
         std::vector<std::vector<double>> X((size_t) R, std::vector<double>((size_t) E));

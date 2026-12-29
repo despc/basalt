@@ -55,7 +55,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
-    if (ahead_n > 0 && l + 1 < LE && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
+    if (ahead_n > 0 && l + 1 < c_le && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;
@@ -104,29 +104,46 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
         ++m.cnt[(size_t) e];
     }
-    // multi-GPU: each peer's rows go in its own contiguous block after local rows [rows_local, T*K)
-    if (!pps.empty() && pre_mmq) {
-        const size_t np = pps.size();
+    // multi-GPU: balance the peer's resident experts against main GPU compute + PCIe streaming; the peer's rows go
+    // last (before any CPU rows) as one contiguous block [rows_local, rows_local + rows_peer).
+    if (ppc && pre_mmq) {
         on_peer.assign((size_t) m.g->n_expert, 0);
-        rows_peer.assign(np, 0);
-        peer_row_off.assign(np, 0);
-        order_peer.assign(np, {});
-        int64_t total_peer = 0;
+        int64_t n_main_exp = 0, main_comp_rows = 0;
+        uint64_t ram_bytes = 0;
+        std::vector<PeerCand> cands;
+        cands.reserve((size_t) m.g->n_expert);
+        const bool ahead_ok = ahead_n > 0 && m.ahead_layer[l & 1] == l;
+        const bool peer_excl = m.ring_peer != nullptr && m.ring_peer->exclusive();
+        const double cpu_share = (cpu_maybe && m.cpu_share_now > 0.0) ? m.cpu_share_now : 0.0;
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
-            if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
+            if (c == 0) continue;
+            const bool on_main = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+            if (on_main) {
+                ++n_main_exp;
+                main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
                 continue;
-            for (size_t pi = 0; pi < np; ++pi) {
-                PeerPrefill* P = pps[pi];
-                if (!P->peer || !P->peer->has(l, e)) continue;
-                if (rows_peer[pi] + c > P->cap_rows) continue;
-                on_peer[(size_t) e] = (char) (1 + pi);
-                rows_peer[pi] += c;
-                total_peer += c;
-                break;
+            }
+            const uint64_t eb = (uint64_t) lay.blob_size(l, e);
+            if (ppc->peer && ppc->peer->has(l, e)) {
+                cands.push_back(PeerCand{e, c, eb});
+            } else {
+                const bool in_ahead = ahead_ok && m.ahead_slot[l & 1][(size_t) e] >= 0;
+                ++n_main_exp;
+                main_comp_rows += fp4_l ? peer_pad_fp4_rows(c) : (int64_t) c;
+                if (!in_ahead) ram_bytes += eb;
             }
         }
-        rows_local = T * K - total_peer;
+        const int64_t red_cap = (ppc->share && ppc->share->can_reduce((int) T)) ? T : 0;
+        const PeerDecision dec = balance_peer_layer(
+            ppc->rates, fp4_l, peer_excl, ppc->cap_rows, n_main_exp, main_comp_rows, ram_bytes,
+            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share, red_cap);
+        for (int i = 0; i < dec.take; ++i) {
+            on_peer[(size_t) cands[(size_t) i].expert] = 1;
+            rows_peer += cands[(size_t) i].rows;
+        }
+        peer_reduce = dec.reduce;
+        rows_local = T * K - rows_peer;
     }
     cpu_select();
     {
@@ -136,13 +153,9 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
                 m.off[(size_t) e] = r;
                 r += m.cnt[(size_t) e];
             }
-        // each peer's rows contiguous in order_peer[pi]'s order
-        for (size_t pi = 0; pi < pps.size() && !on_peer.empty(); ++pi) {
-            peer_row_off[pi] = r;
-            const char tag = (char) (1 + pi);
-            for (int32_t e = 0; e < m.g->n_expert; ++e)
-                if (on_peer[(size_t) e] == tag) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
-        }
+        // the peer's rows in order_peer's order: its groups need them contiguous
+        for (int32_t e = 0; e < m.g->n_expert && !on_peer.empty(); ++e)
+            if (on_peer[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         for (int32_t e = 0; e < m.g->n_expert && !on_cpu.empty(); ++e)   // the CPU's block, last
             if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
         m.off[(size_t) m.g->n_expert] = r;
@@ -153,6 +166,15 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         const int32_t p = fill[(size_t) e]++;
         slot_h[(size_t) i] = p;
         src_h[(size_t) p] = (int32_t) (i / K);
+    }
+    // Reuse dead m.ids_host to hold routing-weight indices for peer slots only when PeerShare::Reduce won.
+    if (peer_reduce) {
+        const int32_t lo = (int32_t) rows_local;
+        const int32_t hi = (int32_t) (rows_local + rows_peer);
+        for (int64_t i = 0; i < T * K; ++i) {
+            const int32_t p = slot_h[(size_t) i];
+            if (p >= lo && p < hi) m.ids_host[(size_t) p] = (int32_t) i;
+        }
     }
     if (grp_mapped) {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
@@ -165,13 +187,10 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
             return false;
         }
     }
-    // the experts, in id order: resident ones from VRAM, peers to their own queues, the others through the staging ring
-    for (int32_t e = 0; e < m.g->n_expert; ++e) {
-        if (m.cnt[(size_t) e] <= 0 || (!on_cpu.empty() && on_cpu[(size_t) e])) continue;
-        const char tag = on_peer.empty() ? 0 : on_peer[(size_t) e];
-        if (tag > 0) order_peer[(size_t) (tag - 1)].push_back(e);
-        else order.push_back(e);
-    }
+    // the experts, in id order: resident ones from VRAM, the others through the staging ring
+    for (int32_t e = 0; e < m.g->n_expert; ++e)
+        if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
+            (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
     return true;
 }
 
