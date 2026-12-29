@@ -23,8 +23,7 @@ __device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 #else
-    (void) dst;
-    (void) src;
+    *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<const uint32_t*>(src);
 #endif
 }
 
@@ -32,8 +31,7 @@ __device__ __forceinline__ void cp_async_ca_8(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 #else
-    (void) dst;
-    (void) src;
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
 #endif
 }
 
@@ -42,8 +40,7 @@ __device__ __forceinline__ void cp_async_ca_8_l2_128(void* dst, const void* src)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 8;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 #else
-    (void) dst;
-    (void) src;
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(src);
 #endif
 }
 
@@ -51,8 +48,7 @@ __device__ __forceinline__ void cp_async_ca_16(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 #else
-    (void) dst;
-    (void) src;
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
 }
 
@@ -60,8 +56,7 @@ __device__ __forceinline__ void cp_async_cg_16(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 #else
-    (void) dst;
-    (void) src;
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
 }
 
@@ -70,8 +65,7 @@ __device__ __forceinline__ void cp_async_cg_16_l2_128(void* dst, const void* src
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 #else
-    (void) dst;
-    (void) src;
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
 #endif
 }
 
