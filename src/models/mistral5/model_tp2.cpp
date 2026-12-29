@@ -208,13 +208,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             if (req.gpus.cards[i].device == req.gpus.cards[j].device)
                 return fail("--gpu-mode tensor requires distinct CUDA devices");
     if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
-    if (req.vision) {
-        if (!g.vision) return fail("--vision: the pack has no image encoder");
-        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
-        basalt::log::info("basalt mistral5",
-                          "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) ImageEncoder::region_bytes(g) / (double) kGiB);
-    }
+    if (req.vision && !g.vision) return fail("--vision: the pack has no image encoder");
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
@@ -491,7 +485,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.expert_cache = req.expert_cache;
     ecfg.diag_tier_vram = req.diag_tier_vram;
     ecfg.resident_budget = req.resident_budget;
-    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_);
+    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_) +
+                        (req.vision ? ImageEncoder::staged_bytes_ring(g) : 0);
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).
@@ -509,6 +504,13 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
 
     tp_experts_ = std::make_unique<TpExpertStore>();
     if (!tp_experts_->open(ecfg, *tp_worker_, reads, err)) return fail(err);
+    if (req.vision) {
+        if (!vis_.stage(pack_, fd_, err, platform::ram_reserve() + tp_experts_->ram_bytes()))
+            return fail("vision: " + err);
+        basalt::log::info("basalt mistral5",
+                          "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) ImageEncoder::region_bytes(g) / (double) kGiB);
+    }
 
     basalt::log::info("basalt mistral5",
                       "gpu-mode tensor (GPU %d + GPU %d, link %s): %.2f GiB dense/card, experts %.2f + %.2f GiB on cards (%lld + %lld slots), "
