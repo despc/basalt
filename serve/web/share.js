@@ -135,7 +135,7 @@ function drawSaltyCard(c, d, k) {
  x.fillStyle = "#FFF1D6"; x.textBaseline = "alphabetic"; x.fillText(nm, W - 24 - nw - 9, 41);
  // the side: the cards as a small label over the model; a divider; the four results; a flavour line; the mark and name in the footer a flavour line, the footer
  const L = 72, R = 684;
- const hwText = [d.gpu, d.bench ? "" : d.cpu].filter(Boolean).join("  \u00b7  ");
+ const hwText = [d.gpu, d.cpu].filter(Boolean).join("  \u00b7  ");
  if (hwText) { const hw = hwText.split("").join(String.fromCharCode(8202)); fit(x, hw, 600, 17, "Geist", R - L); x.fillStyle = "#A7B0B8"; x.fillText(hw, L, 84); }
  fit(x, d.model, 700, 46, "Geist", R - L); x.fillStyle = "#E9ECEE"; x.fillText(d.model, L, 138);
  const [ver, commit] = String(d.build || "").split(" \u00b7 ");

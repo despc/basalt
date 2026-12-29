@@ -327,6 +327,8 @@ window.BASALT_LOCALES.fr = {
   "bench.title": "Benchmark",
   "bench.model": "Modèle",
   "bench.gpu": "GPU",
+  "bench.ram": "RAM",
+  "bench.cpu": "CPU",
   "bench.intro": "Lance une fois quatre prompts fixes sur le modèle chargé. La réflexion est désactivée.",
   "bench.run": "Lancer",
   "bench.again": "Relancer",

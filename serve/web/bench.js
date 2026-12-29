@@ -89,7 +89,10 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
     const msg = run && run.msg ? t(run.msg.key, run.msg.params) : !r ? t("bench.noModel") : run && run.active ? phase : "";
     return `<div class="bnp" role="dialog" aria-modal="true" aria-label="${esc(t("topbar.bench"))}" tabindex="-1">`
       + `<div class="bh"><h2>${esc(t("bench.title"))}</h2><button type="button" class="xb" id="bn-close" aria-label="${esc(t("topbar.close"))}">${ICON_CLOSE}</button></div>`
-      + `<dl class="bm"><dt>${esc(t("bench.model"))}</dt><dd>${esc(rig.model || "-")}</dd><dt>${esc(t("bench.gpu"))}</dt><dd>${esc(rig.gpu || "-")}</dd></dl>`
+      + `<dl class="bm"><dt>${esc(t("bench.model"))}</dt><dd>${esc(rig.model || "-")}</dd><dt>${esc(t("bench.gpu"))}</dt><dd>${esc(rig.gpu || "-")}</dd>`
+      + (rig.ram ? `<dt>${esc(t("bench.ram"))}</dt><dd>${esc(rig.ram)}</dd>` : "")
+      + (rig.cpuName ? `<dt>${esc(t("bench.cpu"))}</dt><dd>${esc(rig.cpuName)}</dd>` : "")
+      + `</dl>`
       + `<p class="bi">${esc(t("bench.intro"))}</p><div class="bt">${BENCH_ORDER.map(rowHtml).join("")}</div>`
       + `<div class="bf"><p class="bs" id="bn-msg" role="status">${esc(msg)}</p>${act}</div></div>`;
   }

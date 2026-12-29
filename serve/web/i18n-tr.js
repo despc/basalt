@@ -327,6 +327,8 @@ window.BASALT_LOCALES.tr = {
   "bench.title": "Benchmark",
   "bench.model": "Model",
   "bench.gpu": "GPU",
+  "bench.ram": "RAM",
+  "bench.cpu": "CPU",
   "bench.intro": "Yüklenen modele dört sabit prompt'u birer kez çalıştırır. Düşünme kapalıdır.",
   "bench.run": "Çalıştır",
   "bench.again": "Yeniden çalıştır",

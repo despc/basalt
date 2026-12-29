@@ -327,6 +327,8 @@ window.BASALT_LOCALES.ar = {
   "bench.title": "اختبار الأداء",
   "bench.model": "النموذج",
   "bench.gpu": "GPU",
+  "bench.ram": "RAM",
+  "bench.cpu": "CPU",
   "bench.intro": "يشغّل أربعة برومبتات ثابتة على النموذج المحمّل مرة واحدة، مع إيقاف التفكير.",
   "bench.run": "ابدأ",
   "bench.again": "أعد الاختبار",

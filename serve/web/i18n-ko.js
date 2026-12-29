@@ -327,6 +327,8 @@ window.BASALT_LOCALES.ko = {
   "bench.title": "벤치마크",
   "bench.model": "모델",
   "bench.gpu": "GPU",
+  "bench.ram": "RAM",
+  "bench.cpu": "CPU",
   "bench.intro": "로드된 모델에 고정 프롬프트 4개를 한 번씩 실행합니다. 추론은 꺼져 있습니다.",
   "bench.run": "실행",
   "bench.again": "다시 실행",

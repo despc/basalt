@@ -327,6 +327,8 @@ window.BASALT_LOCALES.en = {
   "bench.title": "Benchmark",
   "bench.model": "Model",
   "bench.gpu": "GPU",
+  "bench.ram": "RAM",
+  "bench.cpu": "CPU",
   "bench.intro": "Runs four fixed prompts against the loaded model, once. Thinking is off.",
   "bench.run": "Run",
   "bench.again": "Run again",

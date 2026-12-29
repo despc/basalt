@@ -327,6 +327,8 @@ window.BASALT_LOCALES.hu = {
   "bench.title": "Benchmark",
   "bench.model": "Modell",
   "bench.gpu": "GPU",
+  "bench.ram": "RAM",
+  "bench.cpu": "CPU",
   "bench.intro": "Négy rögzített promptot futtat a betöltött modellen, egyszer. A gondolkodás ki van kapcsolva.",
   "bench.run": "Futtatás",
   "bench.again": "Újrafuttatás",

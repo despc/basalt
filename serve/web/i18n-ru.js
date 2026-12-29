@@ -327,6 +327,8 @@ window.BASALT_LOCALES.ru = {
   "bench.title": "Бенчмарк",
   "bench.model": "Модель",
   "bench.gpu": "GPU",
+  "bench.ram": "RAM",
+  "bench.cpu": "CPU",
   "bench.intro": "По разу прогоняет четыре фиксированных промпта на загруженной модели. Размышление выключено.",
   "bench.run": "Старт",
   "bench.again": "Повторить",

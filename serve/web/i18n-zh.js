@@ -327,6 +327,8 @@ window.BASALT_LOCALES.zh = {
   "bench.title": "基准测试",
   "bench.model": "模型",
   "bench.gpu": "GPU",
+  "bench.ram": "RAM",
+  "bench.cpu": "CPU",
   "bench.intro": "对已加载的模型运行一次四个固定提示词（已关闭思考）。",
   "bench.run": "运行",
   "bench.again": "再次运行",

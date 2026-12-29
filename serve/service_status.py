@@ -16,6 +16,23 @@ def pool_kv(kvs: list[dict]) -> dict:
             "capacity_tokens": sum(caps) if caps and None not in caps else None}
 
 
+def _engine_rss_bytes(engine) -> int | None:
+    proc = getattr(engine, "proc", None)
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        return None
+    return None
+
+
 class ServiceStatus:
     """Service's reports: token rates, the slot table, metrics, the best requests and the status body."""
 
@@ -252,7 +269,8 @@ class ServiceStatus:
         cards, l3 = engine_facts(info)
         # a start under way reads 0; the last READY's context stands in until the new one arrives
         engine = {"model": self.model, "max_context": self.engine.max_context or getattr(self.engine, "known_ctx", 0), **info,
-                  "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
+                  "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None,
+                  "rss_bytes": _engine_rss_bytes(self.engine)}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else \
             {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}
         with self.status_lock:
