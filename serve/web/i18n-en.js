@@ -344,7 +344,7 @@ window.BASALT_LOCALES.en = {
   "bench.conv": "Conversation",
   "bench.struct": "Structured JSON",
   "bench.prose": "Prose",
-  "bench.prefill": "Prefill (16K)",
+  "bench.prefill": "Prefill (100K)",
   "bench.wallNote": "The server sent no timings: rates here come from the wall clock.",
   "topbar.menu": "Server menu",
   "topbar.pages": "Pages",

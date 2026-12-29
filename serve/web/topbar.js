@@ -21,7 +21,15 @@ function modelGpus(state, id) {
   const used = all.filter(g => want.has(key(g)));
   return want.size && used.length === want.size ? used : all;
 }
-const gpuNames = (state, id) => modelGpus(state, id).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
+const gpuPcie = (state, g) => {
+  const live = ((state && state.hardware && state.hardware.gpus) || []).find(x => x.index === g.index);
+  const gen = live && (live.pcie_gen_max || live.pcie_gen), w = live && live.pcie_width;
+  return gen && w ? ` (PCIe ${gen}.0 x${w})` : "";
+};
+const gpuNames = (state, id) => modelGpus(state, id).map(g => {
+  const name = shortGpu(g.name);
+  return name ? name + gpuPcie(state, g) : "";
+}).filter(Boolean).join(" + ");
 
 /* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
    its fallback all use that rule ---- */

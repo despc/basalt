@@ -67,10 +67,11 @@ function drawBench(c,d){
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
  x.font='700 66px Geist';x.fillText("Basalt",L+92,118);
- x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
- x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
+ x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,192);
+ if(d.gpu){fit(x,d.gpu,500,21,"Geist",W-2*L);x.fillStyle="#A7B0B8";x.fillText(d.gpu,L,226);}
+ if(d.cpu){fit(x,d.cpu,400,17,'"Geist Mono"',W-2*L);x.fillStyle="#7E8993";x.fillText(d.cpu,L,254);}
  const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
- const rows=[["conv","Conversation"],["struct","Structured JSON"],["prose","Prose"],["prefill","Prefill (16K)"]];
+ const rows=[["conv","Conversation"],["struct","Structured JSON"],["prose","Prose"],["prefill","Prefill (100K)"]];
  rows.forEach(([id,label],i)=>{
   const r=d.bench.rows[id],y=318+i*56;if(!r)return;
   // one size per row: label, the number right-aligned in one column, the unit
@@ -135,11 +136,11 @@ function drawSaltyCard(c, d, k) {
  x.fillStyle = "#FFF1D6"; x.textBaseline = "alphabetic"; x.fillText(nm, W - 24 - nw - 9, 41);
  // the side: the cards as a small label over the model; a divider; the four results; a flavour line; the mark and name in the footer a flavour line, the footer
  const L = 72, R = 684;
- const hwText = [d.gpu, d.cpu].filter(Boolean).join("  \u00b7  ");
- if (hwText) { const hw = hwText.split("").join(String.fromCharCode(8202)); fit(x, hw, 600, 17, "Geist", R - L); x.fillStyle = "#A7B0B8"; x.fillText(hw, L, 84); }
- fit(x, d.model, 700, 46, "Geist", R - L); x.fillStyle = "#E9ECEE"; x.fillText(d.model, L, 138);
+ if (d.gpu) { fit(x, d.gpu, 600, 16, "Geist", R - L); x.fillStyle = "#A7B0B8"; x.fillText(d.gpu, L, d.cpu ? 68 : 84); }
+ if (d.cpu) { fit(x, d.cpu, 400, 14, '"Geist Mono"', R - L); x.fillStyle = "#7E8993"; x.fillText(d.cpu, L, 92); }
+ fit(x, d.model, 700, 44, "Geist", R - L); x.fillStyle = "#E9ECEE"; x.fillText(d.model, L, 144);
  const [ver, commit] = String(d.build || "").split(" \u00b7 ");
- x.font = '400 19px Geist'; x.fillStyle = "#A7B0B8"; x.fillText(d.date, L, 172);
+ x.font = '400 19px Geist'; x.fillStyle = "#A7B0B8"; x.fillText(d.date, L, 176);
  // the divider, a spell's trail: a spark, then a glowing line that tapers out, with a few embers along it
  const DY = 204;
  x.save(); x.shadowColor = "#F2662B"; x.shadowBlur = 10;
@@ -151,7 +152,7 @@ function drawSaltyCard(c, d, k) {
  x.restore();
  const n = (v, dp) => v == null ? "-" : v.toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: dp });
  if (d.bench) {
- [["conv", "Conversation"], ["struct", "Structured JSON"], ["prose", "Prose"], ["prefill", "Prefill (16K)"]].forEach(([id, label], i) => {
+ [["conv", "Conversation"], ["struct", "Structured JSON"], ["prose", "Prose"], ["prefill", "Prefill (100K)"]].forEach(([id, label], i) => {
   const cy = 256 + i * 66, r = d.bench.rows[id];
   x.fillStyle = "#1E252B"; x.beginPath(); x.roundRect(L, cy - 22, 44, 44, 11); x.fill();
   x.save(); x.translate(L + 10, cy - 12); x.strokeStyle = "#FFB547"; x.lineWidth = 2; x.lineCap = "round"; x.lineJoin = "round"; x.stroke(new Path2D(ICONS[id])); x.restore();

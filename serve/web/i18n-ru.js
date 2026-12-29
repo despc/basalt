@@ -344,7 +344,7 @@ window.BASALT_LOCALES.ru = {
   "bench.conv": "Диалог",
   "bench.struct": "Структурный JSON",
   "bench.prose": "Проза",
-  "bench.prefill": "Префилл (16K)",
+  "bench.prefill": "Префилл (100K)",
   "bench.wallNote": "Сервер не прислал тайминги: скорость посчитана по системным часам.",
   "topbar.menu": "Меню сервера",
   "topbar.pages": "Страницы",

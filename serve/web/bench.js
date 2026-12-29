@@ -172,8 +172,8 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
   function open(rigFn, fresh) {
     close();
     getRig = rigFn;
-    const prev = saved();
-    if (prev && !fresh) { show(prev); return; }
+    const prev = saved(), cur = getRig();
+    if (prev && !fresh && prev.model === cur.model && prev.gpu === cur.gpu && prev.cpu === cur.cpu) { show(prev); return; }
     returnTo = document.activeElement;
     run = null;
     host = document.createElement("div"); host.className = "scrim";
