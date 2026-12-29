@@ -409,7 +409,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         return most;
     };
-    peer_compute_ = open_peer_shares(rows_);
+    peer_compute_ = (total_rows <= kPeerComputeMaxRows) && open_peer_shares(rows_);
     // During an external loan the other program can already be using the reserve. Stage one layer at a time
     // and pay for the whole prompt from the remaining copies, counting only segments closed for this prompt.
     boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
@@ -667,8 +667,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             kv_stage_loan_ = true;
         }
     }
-    uint64_t untouched = 0;
-    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
+    uint64_t untouched = protect ? loan : bufs_.left;
+    if (!peer_compute_ && !alloc_scan_fork(protect, untouched, kMargin, untouched, err)) return false;
     if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
     int reused = 0, ready = 0, files = 0;
     ram_.assign((size_t) NL, {});

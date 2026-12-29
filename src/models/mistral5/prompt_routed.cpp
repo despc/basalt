@@ -224,6 +224,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 // Open buffers wide enough for the read serve it both ways, but for a staging opened for a routed read alone; a pass when it was asked for as
 // many chunks (it may hold fewer, for want of room), or inside an external loan, where every pass is one chunk. False: begin() opens anew.
 bool PromptPath::take_open(cudaStream_t st, int rows) {
+    if (peer_compute_ != (rows <= kPeerComputeMaxRows && m_.tier() && !m_.tier()->peers().empty())) return false;
     const bool pass = !staging_ || (!small_ && (boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_)));
     const bool routed = staging_ && chunk_by_chunk(rows, rows_, pass_slots(), pass) && routed_pays(std::min(rows, rows_));
     if (!routed && !pass) return false;
