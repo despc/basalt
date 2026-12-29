@@ -11,7 +11,9 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -195,10 +197,123 @@ void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
 }
 
-void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {
+void PromptPath::peer_experts_run(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out,
+                                  cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert, k = g.n_used, LT = g.n_latent;
+    const int64_t n_pairs = (int64_t) rows * k;
+    core::ExpertTier* tier = m_.tier();
+    const size_t n_peers = peer_shares_.size();
+
+    if (cudaMemcpyAsync(peer_ids_h_, ids, (size_t) n_pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaEventRecord(peer_ev_, st) != cudaSuccess || cudaEventSynchronize(peer_ev_) != cudaSuccess) {
+        throw std::runtime_error("mistral5 prompt peer-compute: failed to read routing ids");
+    }
+
+    const int8_t* cmap = peer_card_map_.data() + (size_t) l * NE;
+    int32_t cnt[512] = {};
+    int32_t off[512] = {};
+    for (int64_t p = 0; p < n_pairs; ++p) {
+        const int32_t e = peer_ids_h_[p];
+        if (e >= 0 && e < NE && cmap[e] >= 0) {
+            ++cnt[e];
+            peer_ids_local_h_[p] = -1;
+        } else {
+            peer_ids_local_h_[p] = e;
+        }
+    }
+    int32_t cur = 0;
+    for (int e = 0; e < NE; ++e) {
+        off[e] = cur;
+        cur += cnt[e];
+        cnt[e] = 0;
+    }
+    for (int64_t p = 0; p < n_pairs; ++p) {
+        const int32_t e = peer_ids_h_[p];
+        if (e >= 0 && e < NE && cmap[e] >= 0) {
+            const int32_t pos = off[e] + cnt[e]++;
+            peer_tok_buf_[(size_t) pos] = (int32_t) (p / k);
+            peer_pair_buf_[(size_t) pos] = (int32_t) p;
+        }
+    }
+
+    std::vector<std::vector<prefill::PeerShare::Expert>> pex(n_peers);
+    for (int e = 0; e < NE; ++e) {
+        if (cnt[e] == 0) continue;
+        const int c = cmap[e];
+        prefill::PeerShare::Expert ex;
+        ex.blob = tier->locate(l, e).peer;
+        ex.on_peer = true;
+        ex.tok = peer_tok_buf_.data() + off[e];
+        ex.pair = peer_pair_buf_.data() + off[e];
+        ex.n = cnt[e];
+        pex[(size_t) c].push_back(ex);
+    }
+
+    if (cudaMemcpyAsync(peer_ids_d_, peer_ids_local_h_, (size_t) n_pairs * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess)
+        throw std::runtime_error("mistral5 prompt peer-compute: failed to upload local ids");
+
+    const bk::NativeExpertLayout NL = bk::native_expert_layout(39, 39, LT, g.n_ff_exp);
+    prefill::PeerShare::Layer PL;
+    PL.gu_type = 39;
+    PL.d_type = 39;
+    PL.gateless = true;
+    PL.zero_copy = true;
+    PL.down_off = NL.down_off;
+    PL.act_quant = [cap = g.clamp, F = g.n_ff_exp](const float* up, void* hq, const prefill::PeerShare::Launch& ln, void* s) {
+        prefill::mmq::relu2_clamped_quantize(up, hq, 39, ln.rows, F, cap, s);
+    };
+
+    std::fill(peer_active_.begin(), peer_active_.end(), (uint8_t) 0);
+    // Launch slowest peers (Volta) first so their transfers/kernels overlap with Blackwell peer and main GPU.
+    for (size_t ci = n_peers; ci-- > 0;) {
+        if (pex[ci].empty()) continue;
+        peer_red_[ci].w_main = rw;
+        peer_red_[ci].w_count = n_pairs;
+        peer_red_[ci].acc_dst = out + (size_t) (ci + 1) * (size_t) rows * (size_t) LT;
+        peer_red_[ci].force = true;
+        peer_red_[ci].active = false;
+        std::string serr;
+        if (!peer_shares_[ci]->run(PL, lat, rows, pex[ci], nullptr, st, serr, &peer_red_[ci]))
+            throw std::runtime_error("mistral5 prompt peer-compute: " + serr);
+        peer_active_[ci] = 1;
+    }
+
+    if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
+    const bool colmajor_dn = tier && tier->fmt(l).sparse_down;
+    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, peer_ids_d_,
+                    rows, n_pairs, out, st, colmajor_dn, tier && tier->fmt(l).down_sectors, rw);
+    if (l == 0) pass_rows_ += rows;
+    if (staging_ && !hold_) {
+        cudaEventRecord(done_[l % banks_], st);
+        if (l + 1 < g.n_moe) {
+            std::string err;
+            if (!issue(l + 1, rows, st, err)) throw std::runtime_error(err);
+        }
+    }
+}
+
+void PromptPath::peer_finish(int rows, float* out, const float* lat_norm, float eps, float* latn, cudaStream_t st) {
+    const int LT = m_.geo().n_latent;
+    const int64_t n = (int64_t) rows * LT;
+    for (size_t c = 0; c < peer_shares_.size(); ++c) {
+        if (!peer_active_[c]) continue;
+        std::string serr;
+        if (!peer_shares_[c]->join(st, serr))
+            throw std::runtime_error("mistral5 prompt peer-compute join: " + serr);
+        bk::add_inplace(out, out + (size_t) (c + 1) * (size_t) n, n, st);
+        peer_active_[c] = 0;
+    }
+    bk::rms_norm_rows(out, lat_norm, rows, LT, eps, latn, st);
+}
+
+void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready,
+                         const float* rw) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
     if (!lat_ready) quantize_latent(lat, rows, st);
+    if (peer_compute_ && rw != nullptr) return peer_experts_run(l, lat, ids, rw, rows, out, st);
     if (staging_ && routed_) return experts_routed(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down;

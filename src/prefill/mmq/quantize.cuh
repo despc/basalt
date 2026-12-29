@@ -33,3 +33,8 @@ void swiglu_clamped_quantize_exact_mmq_q8_1_cuda(
         int64_t ne00, int64_t ne0, int64_t rows, float limit,
         const uint8_t * const * tail_ptrs, const uint8_t * tail_blobs, size_t tail_stride, size_t tail_off,
         const int32_t * tail_bounds, int tail_n, cudaStream_t stream);
+
+// Fused soft-capped squared ReLU (r = u <= 0 ? 0 : cap * tanh(u / cap); h = r * r) + block_q8_1_mmq quantization.
+void relu2_clamped_quantize_mmq_q8_1_cuda(
+        const float * up, void * vy, ggml_type type_x,
+        int64_t ne00, int64_t ne0, int64_t rows, float cap, cudaStream_t stream);

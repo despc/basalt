@@ -81,6 +81,9 @@ struct ClampedTails {
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
                              float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false);
 
+/// Fused soft-capped squared ReLU + q8_1 MMQ quantization (requires `n_ff % 4 == 0`) for gateless experts.
+void relu2_clamped_quantize(const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff, float cap, void* stream);
+
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
 /// the card.

@@ -512,7 +512,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
-            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_, false, w.rw);
         }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -523,6 +523,13 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    if (w.prompt_rows(rows) && prompt_->peer_compute()) {
+        prompt_->peer_finish(rows, w.ex_rows, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+        bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+        adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
+        adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
+        return;
+    }
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,

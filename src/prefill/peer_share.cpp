@@ -87,7 +87,7 @@ void PeerShare::Impl::products(const Layer& L, const Launch& l, int sb, int b, b
     p.w = zc ? nullptr : (l.stage + L.gu_stride * (size_t) l.q0);
     p.w_ptrs = zc ? (w_ptrs[sb] + l.q0) : nullptr;
     p.type = L.gu_type;
-    p.w_rows = 2 * d.n_ff;
+    p.w_rows = L.gateless ? d.n_ff : 2 * d.n_ff;
     p.w_cols = d.n_embd;
     p.expert_bytes = L.gu_stride;
     p.n = l.n;
@@ -399,7 +399,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         err = "peer share: out of memory for peer activations";
         return false;
     }
-    const bool use_reduce = all_pairs && r > n_tokens && n_tokens > 0 && m.ensure_reduce(acc_bytes);
+    const bool use_reduce = all_pairs && (reduce && reduce->force ? r > 0 : r > n_tokens) && n_tokens > 0 && m.ensure_reduce(acc_bytes);
     const int nonreduce_bufs = (!use_reduce && r > 0) ? m.ensure_nonreduce_out() : d.bufs;
     if (use_reduce) {
         reduce->active = true;

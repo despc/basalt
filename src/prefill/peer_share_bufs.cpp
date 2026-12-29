@@ -118,7 +118,7 @@ bool PeerShare::Impl::ensure_launch_bufs(int64_t want_rows) {
         void *pxq = nullptr, *pout = nullptr, *pgu = nullptr, *phq = nullptr;
         const bool ok = cudaMalloc(&pxq, mmq::q8_bytes(rows, d.n_embd)) == cudaSuccess &&
                         cudaMalloc(&pout, (size_t) rows * (size_t) d.n_embd * 4) == cudaSuccess &&
-                        cudaMalloc(&pgu, (size_t) rows * (size_t) d.n_ff * 2 * 4) == cudaSuccess &&
+                        cudaMalloc(&pgu, (size_t) rows * (size_t) d.n_ff * (d.gateless ? 1 : 2) * 4) == cudaSuccess &&
                         cudaMalloc(&phq, mmq::q8_bytes(rows, d.n_ff)) == cudaSuccess;
         if (!ok) {
             if (phq) cudaFree(phq);

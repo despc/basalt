@@ -37,7 +37,7 @@ inline size_t launch_scratch_bytes(const PeerShare::Dims& d, int64_t rows) {
     if (rows <= 0) return 0;
     return (size_t) core::cuda_malloc_bytes(mmq::q8_bytes(rows, d.n_embd)) +
            (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_embd * 4) +
-           (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_ff * 2 * 4) +
+           (size_t) core::cuda_malloc_bytes((size_t) rows * (size_t) d.n_ff * (d.gateless ? 1 : 2) * 4) +
            (size_t) core::cuda_malloc_bytes(mmq::q8_bytes(rows, d.n_ff));
 }
 
@@ -62,7 +62,7 @@ inline void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
         if (b < peer_out_bufs) peer((size_t) R * (size_t) d.n_embd * 4);   // out
         host((size_t) R * (size_t) d.n_embd * 4);                    // hrows
     }
-    peer((size_t) R * (size_t) d.n_ff * 2 * 4);                      // gu
+    peer((size_t) R * (size_t) d.n_ff * (d.gateless ? 1 : 2) * 4);   // gu
     if (!d.fused_act) peer((size_t) R * (size_t) d.n_ff * 4);        // h
     peer(mmq::q8_bytes(R, d.n_ff));                                  // hq
     peer((size_t) R * 4);                                            // ident

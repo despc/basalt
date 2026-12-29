@@ -24,6 +24,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/peer_share.hpp"
 #include "models/mistral5/prompt_file_ring.hpp"
 #include "models/mistral5/routed_split.hpp"
 
@@ -127,7 +128,9 @@ public:
     bool began() const { return began_; }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
     /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
-    bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_ && !routed_; }
+    bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_ && !routed_ && !peer_compute_; }
+    /// True when peer-homed routed experts are computed directly on peer GPUs via PeerShare::Reduce instead of staged.
+    bool peer_compute() const { return peer_compute_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     /// Device-byte shortfall for opening prompt buffers and contiguous staging for `tokens` rows against
@@ -163,7 +166,10 @@ public:
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes (skipped when `lat_ready` is true) and run MoE
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false,
+                 const float* rw = nullptr);
+    /// Join peer-computed experts, sum reduced peer outputs with local `out`, and apply `lat_norm` into `latn`.
+    void peer_finish(int rows, float* out, const float* lat_norm, float eps, float* latn, cudaStream_t st);
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
@@ -374,6 +380,20 @@ private:
     bool judged_ = false;
     bool small_ = false;                            // the path was opened for a routed read: a pass opens it again
     uint64_t r_layers_ = 0, r_copies_ = 0, r_cpu_ = 0, r_off_ = 0;
+    // ---- peer-compute prefill (PeerShare::Reduce across all peer GPUs, zero-copy in peer VRAM)
+    bool open_peer_shares(int rows);
+    void peer_experts_run(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
+    bool peer_compute_ = false;
+    bool peer_shares_tried_ = false;
+    std::vector<std::unique_ptr<prefill::PeerShare>> peer_shares_;
+    std::vector<int8_t> peer_card_map_;             // [n_moe * n_expert] peer card index, or -1 if local/staged on main
+    int32_t* peer_ids_d_ = nullptr;                 // [rows_ * n_used] local-only masked ids on main card
+    int32_t* peer_ids_h_ = nullptr;                 // pinned [kMaxChunk * n_used]
+    int32_t* peer_ids_local_h_ = nullptr;           // pinned [kMaxChunk * n_used]
+    cudaEvent_t peer_ev_ = nullptr;
+    std::vector<int32_t> peer_tok_buf_, peer_pair_buf_;
+    std::vector<prefill::PeerShare::Reduce> peer_red_;
+    std::vector<uint8_t> peer_active_;
 };
 
 }  // namespace basalt::models::mistral5

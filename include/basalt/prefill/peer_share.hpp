@@ -36,6 +36,7 @@ public:
         int stage_bufs = 2;            ///< groups staged at once (1 to kMaxStageBufs)
         int bufs = kMaxBufs;           ///< launches in flight (2 or 3)
         bool fused_act = false;        ///< omit pre-allocated FP32 `h` buffer (allocate lazily only if `!Layer::act_quant`)
+        bool gateless = false;         ///< up-only experts ([n_ff, n_embd] instead of [2 * n_ff, n_embd])
         bool reduce_primary = false;   ///< pre-allocate only `out[0]` on peer (allocate `out[1..]` lazily only when `!use_reduce`)
         int reduce_tokens = 0;         ///< pre-allocate [reduce_tokens, n_embd] FP32 reduction buffer in `open` (fixed; off with `reduce_primary`)
         size_t peer_reserve_bytes = 0; ///< peer VRAM kept free during dynamic staging and optional fallback growth
@@ -76,6 +77,8 @@ public:
         /// Peer-resident blobs can be read in place via Product::w_ptrs without a device-to-device copy when `stage` is
         /// empty and `act` does not read weight tails out of `Launch::stage`.
         bool zero_copy = false;
+        /// Gateless experts: first product has `n_ff` rows (up only) instead of `2 * n_ff` (gate + up).
+        bool gateless = false;
         /// Second card: a group's blobs into its staged buffer; empty: copies of blob_bytes each.
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].
@@ -102,6 +105,7 @@ public:
         const float* w_main = nullptr;            ///< main card: routing weights indexed by Expert::pair
         int64_t w_count = 0;                      ///< floats in w_main (<= Dims::max_rows)
         float* acc_dst = nullptr;                 ///< main card: [n_tokens, n_embd] reduced sum destination
+        bool force = false;                       ///< always reduce into `acc_dst` when `r > 0` (even if `r <= n_tokens`)
         bool active = false;                      ///< out: true when this run uses peer-side reduction
     };
     /// Whether the second card currently has free headroom for a temporary [n_tokens, n_embd] FP32 reduction buffer.
