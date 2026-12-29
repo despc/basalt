@@ -135,8 +135,6 @@ if(BASALT_VOLTA_PEER_FLAGS)
     src/prefill/mmq/quantize_swiglu.cu
     src/models/qwen4exp/kernels/dec_moe.cu
     src/models/qwen4exp/kernels/dec_moe_peer.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_mix.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_exl3.cu
     src/prefill/moe_mmq.cu
     src/prefill/mmq/mmq_host.cu
     src/prefill/mmq/mmq_fixup.cu
