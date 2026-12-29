@@ -134,7 +134,37 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
         const std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
         bool every = true;
         for (int k : per) every = every && k > 0;
-        if (every) split_ = core::policy::split_homes(per);
+        if (every) {
+            // When peer GPUs mix fast modern cards (Ampere/Blackwell, cc >= 8) with Volta (cc < 8),
+            // place the hottest peer ranks on the faster cards first and stripe the colder tail across Volta.
+            std::vector<size_t> fast_idx, slow_idx;
+            if (s_.gpus.cards.size() == peers_.size() + 1) {
+                for (size_t c = 0; c < peers_.size(); ++c) {
+                    const int maj = s_.gpus.cards[c + 1].info.cc_major;
+                    if (maj > 0 && maj < 8) slow_idx.push_back(c);
+                    else fast_idx.push_back(c);
+                }
+            }
+            if (!fast_idx.empty() && !slow_idx.empty()) {
+                split_.per = per;
+                split_.card.clear();
+                split_.at.clear();
+                auto append_group = [&](const std::vector<size_t>& idxs) {
+                    std::vector<int> gper;
+                    gper.reserve(idxs.size());
+                    for (size_t c : idxs) gper.push_back(per[c]);
+                    const core::policy::PeerSplit gs = core::policy::split_homes(gper);
+                    for (size_t r = 0; r < gs.card.size(); ++r) {
+                        split_.card.push_back((uint8_t) idxs[gs.card[r]]);
+                        split_.at.push_back(gs.at[r]);
+                    }
+                };
+                append_group(fast_idx);
+                append_group(slow_idx);
+            } else {
+                split_ = core::policy::split_homes(per);
+            }
+        }
     }
     fill_share_rates();
     return true;

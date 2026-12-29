@@ -145,7 +145,8 @@ struct TierExperts::Impl {
         const auto& ps = tier->peers();
         bool peer_on = false;
         std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
-        for (size_t c = 0; c < ps.size(); ++c) {
+        for (size_t ci = ps.size(); ci-- > 0;) {
+            const size_t c = ci;
             bool any = false;
             for (int p = 0; p < n; ++p) {
                 const int e = ids_m[p];

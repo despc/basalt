@@ -481,7 +481,25 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
     // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
     // capacities, including entry capacity so padded small plans with few entries still fall back.
-    const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8 &&
+    // On Volta (cc < 8), hardware cp.async does not exist so the staged kernel avoids synchronous SMEM round-trips.
+    const bool sm80 = [&] {
+        static std::atomic<int> cc_cache[cuda_launch::kMaxDevices];
+        const int dev = cuda_launch::current_device();
+        if (dev < 0) return true;
+        int maj = cc_cache[dev].load(std::memory_order_acquire);
+        if (maj == 0) {
+            int v = 0;
+            if (cudaDeviceGetAttribute(&v, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && v > 0) {
+                maj = v;
+                cc_cache[dev].store(maj, std::memory_order_release);
+            } else {
+                (void) cudaGetLastError();
+                return true;
+            }
+        }
+        return maj >= 8;
+    }();
+    const bool mxfp4_cpasync = sm80 && cap_groups >= 2 && cap_entries >= 8 &&
                               (cap_groups >= 4 || cap_entries >= 4 * cap_groups);
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
