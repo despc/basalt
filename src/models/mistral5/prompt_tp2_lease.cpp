@@ -65,7 +65,9 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         return true;
     };
 
-    // Exact disjoint 50/50 staging count per rank: resident experts stay on their GPU, CPU experts balance to 256/256.
+    // Exact disjoint 50/50 staging count per rank: resident experts stay on their GPU, cold experts balance to 256/256
+    // (or follow peer_card % 2 when >= 2 peer GPUs back the store so each rank reads exclusively from its own peer(s)).
+    const bool peer_split = ex->has_peers() && ex->peer_count() >= 2;
     auto most_off_pair = [&](int& m0, int& m1) {
         m0 = m1 = 0;
         for (int l = 0; l < NL; ++l) {
@@ -76,8 +78,9 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
             }
             for (int e = 0; e < NE; ++e) {
                 if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
-                if (c0 <= c1) { ++c0; ++st0; }
-                else          { ++c1; ++st1; }
+                const int r = peer_split ? (ex->peer_card(l, e) & 1) : ((c0 <= c1) ? 0 : 1);
+                if (r == 0) { ++c0; ++st0; }
+                else        { ++c1; ++st1; }
             }
             m0 = std::max(m0, st0);
             m1 = std::max(m1, st1);
@@ -187,6 +190,44 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         err = std::string("cannot prepare tensor-mode prompt buffers: ") + cudaGetErrorString(ce);
         return false;
     }
+    if (ex->has_peers()) {
+        const int np = ex->peer_count();
+        const size_t min_cap = 2 * (size_t) std::max(256, std::max(most0, most1)) * slot;
+        for (int r = 0; r < 2; ++r) {
+            TpRankPf& p = tp_->rk[r];
+            if (p.stage_n <= 0) continue;
+            const size_t bytes = 2 * (size_t) p.stage_n * slot;
+            if (p.bounce_cap_bytes < bytes) {
+                if (p.bounce_host) { cudaFreeHost(p.bounce_host); p.bounce_host = nullptr; p.bounce_cap_bytes = 0; }
+                const size_t alloc_b = std::max(bytes, min_cap);
+                if (cudaHostAlloc((void**) &p.bounce_host, alloc_b, cudaHostAllocPortable) != cudaSuccess) {
+                    p.bounce_host = nullptr;
+                    free_both();
+                    err = "cannot pin peer bounce buffer for tensor-mode prompt (" + std::to_string(alloc_b >> 20) + " MiB)";
+                    return false;
+                }
+                p.bounce_cap_bytes = alloc_b;
+            }
+            if (p.bounce_st.empty()) {
+                p.bounce_devs.assign((size_t) np, -1);
+                p.bounce_st.assign((size_t) np, nullptr);
+                p.bounce_out.assign((size_t) np * 2, nullptr);
+                for (int c = 0; c < np; ++c) {
+                    if (peer_split && (c & 1) != r) continue;
+                    const int pdev = ex->peer_device(c);
+                    p.bounce_devs[(size_t) c] = pdev;
+                    const core::OnDevice there(pdev);
+                    if (cudaStreamCreateWithFlags(&p.bounce_st[(size_t) c], cudaStreamNonBlocking) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&p.bounce_out[(size_t) c * 2], cudaEventDisableTiming) != cudaSuccess ||
+                        cudaEventCreateWithFlags(&p.bounce_out[(size_t) c * 2 + 1], cudaEventDisableTiming) != cudaSuccess) {
+                        free_both();
+                        err = "cannot create peer bounce stream on GPU " + std::to_string(pdev);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     if (sp) sp_init_peer_ab(m_, tp_->rk[0], tp_->rk[1], rows_);
     if (!tp_->warmed) warm_tp_exchange(m_, tp_->rk[0], tp_->rk[1]);   // before any start_rank_pf H2D
     tp_->warmed = true;
@@ -251,20 +292,31 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                 dn[1][(size_t) l * NE + e] = d1 + L.down_off;
             }
         }
-        // Pass 2: balance remaining RAM experts across R0 and R1 (exact 256/256 total when both <= 256 resident).
+        // Pass 2: balance remaining cold experts across R0 and R1 (or follow peer_card % 2 in peer-backed mode).
         for (int e = 0; e < NE; ++e) {
             if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
-            const int r = (c0 <= c1) ? 0 : 1;
+            const int r = peer_split ? (ex->peer_card(l, e) & 1) : ((c0 <= c1) ? 0 : 1);
             int& kr = (r == 0) ? k0 : k1;
             if (r == 0) ++c0; else ++c1;
-            const uint8_t* hb = ex->host_blob(l, e);
-            if (!hb) {
-                free_both();
-                err = "tensor-mode prompt: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no RAM blob";
-                return false;
-            }
             const uint8_t* dev = tp_->rk[r].staging + ((size_t) (l & 1) * tp_->rk[r].stage_n + kr) * slot;
-            tp_->rk[r].ram[(size_t) l].push_back({kr++, hb, bb, ex->host_pinned(l, e)});
+            if (ex->has_peers()) {
+                const uint8_t* pb = ex->peer_blob(l, e);
+                const int pc = ex->peer_card(l, e);
+                if (!pb || pc < 0) {
+                    free_both();
+                    err = "tensor-mode prompt: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no peer blob";
+                    return false;
+                }
+                tp_->rk[r].ram[(size_t) l].push_back({kr++, nullptr, bb, false, pb, (int8_t) pc});
+            } else {
+                const uint8_t* hb = ex->host_blob(l, e);
+                if (!hb) {
+                    free_both();
+                    err = "tensor-mode prompt: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no RAM blob";
+                    return false;
+                }
+                tp_->rk[r].ram[(size_t) l].push_back({kr++, hb, bb, ex->host_pinned(l, e), nullptr, -1});
+            }
             mask[r][(size_t) l * NE + e] = 1;
             up[r][(size_t) l * NE + e] = dev;
             dn[r][(size_t) l * NE + e] = dev + L.down_off;

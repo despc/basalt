@@ -79,6 +79,7 @@ void TpPromptPath::destroy() {
         if (p.copy) cudaStreamSynchronize(p.copy);
         if (p.moe_st) cudaStreamSynchronize(p.moe_st);
         free_rank_pf(p);
+        destroy_rank_bounce(p);
         for (cudaEvent_t e :
              {p.copied[0], p.copied[1], p.done[0], p.done[1], p.staged, p.mtp_staged, p.fork_ev, p.moe_done})
             if (e) cudaEventDestroy(e);

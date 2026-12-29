@@ -81,6 +81,120 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
             !core::build_expert_rank(ranked, total, cfg.profile_layers > 0 ? cfg.profile_layer_lo : 0, p.NL, p.NE, p.rank, err))
             return false;
     }
+    const size_t tn = p.tab_n();
+    p.owner.assign(tn, kCpu), p.on_gpu.assign(tn, 0), p.slot.assign(tn, -1);
+    p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0);
+    for (int b = 0; b < 2; ++b) p.kept[b].assign((size_t) p.rows_cap, 0);
+    p.quant.assign((size_t) p.rows_cap, 0);
+    p.ids_snap.assign((size_t) p.pairs, -1);
+    p.jobs.resize((size_t) p.pairs);
+    p.job_of.assign((size_t) p.NE, -1);
+
+    if (!cfg.peer_devs.empty()) {
+        core::set_peer_portable(true);
+        core::PeerExperts::set_capacity(p.pairs);
+        p.ram_total = 0;
+        p.pinned.assign((size_t) p.NL, 0);
+        if (!p.size_caches(worker, err)) return false;
+
+        const size_t P = cfg.peer_devs.size();
+        p.peers.reserve(P);
+        std::vector<int64_t> cap(P, 0);
+        const uint64_t peer_reserve = 512ull << 20;
+        for (size_t c = 0; c < P; ++c) {
+            auto peer = std::make_unique<core::PeerExperts>();
+            if (!peer->open_plain(cfg.peer_devs[c], p.NL, p.NE, p.width, cfg.n_ff_exp, /*rows=*/nullptr, err))
+                return refuse(err, "peer GPU " + std::to_string(cfg.peer_devs[c]) + ": " + err);
+            const uint64_t rm = peer->room();
+            cap[c] = rm > peer_reserve ? (int64_t) ((rm - peer_reserve) / cfg.slot_bytes) : 0;
+            p.peers.push_back(std::move(peer));
+        }
+        int64_t cap_sum = 0;
+        for (int64_t c : cap) cap_sum += c;
+        if (cap_sum < (int64_t) tn)
+            return refuse(err, "peer GPUs hold " + std::to_string(cap_sum) + " expert slots, need " +
+                                   std::to_string(tn) + " for hybrid tensor+peer mode");
+
+        p.peer_card_map.assign(tn, (int8_t) -1);
+        p.peer_slot_map.assign(tn, -1);
+        std::vector<std::vector<int64_t>> p_slot_bytes(P);
+        std::vector<std::vector<std::pair<int, int>>> p_assign(P);
+        for (int l = 0; l < p.NL; ++l) {
+            const int64_t bb = (int64_t) p.blob_bytes(l);
+            for (int rr = 0; rr < p.NE; ++rr) {
+                const int e = p.ranked(l, rr);
+                size_t chosen = P;
+                for (size_t off = 0; off < P; ++off) {
+                    const size_t c = ((size_t) rr + off) % P;
+                    if ((int64_t) p_slot_bytes[c].size() < cap[c]) { chosen = c; break; }
+                }
+                if (chosen == P) return refuse(err, "peer GPU slot assignment overflow");
+                const int32_t ps = (int32_t) p_slot_bytes[chosen].size();
+                p_slot_bytes[chosen].push_back(bb);
+                p_assign[chosen].emplace_back(l, e);
+                const size_t flat = (size_t) l * p.NE + e;
+                p.peer_card_map[flat] = (int8_t) chosen;
+                p.peer_slot_map[flat] = ps;
+            }
+        }
+        p.peer_slot_count.assign(P, 0);
+        p.peer_byte_count.assign(P, 0);
+        const int file = reads.file_fd(cfg.fd);
+        for (size_t c = 0; c < P; ++c) {
+            if (!p.peers[c]->open_slots(p_slot_bytes[c], err))
+                return refuse(err, "peer GPU " + std::to_string(cfg.peer_devs[c]) + " slots: " + err);
+            p.peer_slot_count[c] = (int64_t) p_slot_bytes[c].size();
+            for (size_t i = 0; i < p_assign[c].size(); ++i) {
+                const auto [l, e] = p_assign[c][i];
+                const uint64_t bb = p.blob_bytes(l);
+                p.peers[c]->admit(l, e, (int32_t) i);
+                p.peer_byte_count[c] += bb;
+                core::LoadItem it;
+                it.file = file;
+                it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset + (uint64_t) e * bb;
+                it.bytes = bb;
+                it.dev = p.peers[c]->slot_ptr((int32_t) i);
+                it.device = cfg.peer_devs[c];
+                reads.add(it);
+            }
+            basalt::log::info("basalt mistral5", "tensor-mode peer GPU %d holds %lld experts (%.2f GiB)",
+                              cfg.peer_devs[c], (long long) p.peer_slot_count[c],
+                              (double) p.peer_byte_count[c] / 1073741824.0);
+        }
+        // Assign R0 & R1 hot experts now and stream them directly from the pack file alongside the peer loads.
+        int64_t main_n[2] = {0, 0}, mtp_n[2] = {0, 0};
+        for (int l = 0; l < p.NL; ++l) {
+            const uint64_t bb = p.blob_bytes(l);
+            size_t used[2] = {0, 0};
+            for (int rr = 0; rr < p.NE; ++rr)
+                for (const int r : {snake(rr), 1 - snake(rr)}) {
+                    const std::vector<int32_t>& ls = p.lslots[r][(size_t) l];
+                    if (used[r] >= ls.size()) continue;
+                    const int e = p.ranked(l, rr);
+                    const int32_t s = ls[used[r]++];
+                    p.assign(l, e, r, s);
+                    ++(p.is_mtp_slot(r, s) ? mtp_n[r] : main_n[r]);
+                    core::LoadItem it;
+                    it.file = file;
+                    it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset + (uint64_t) e * bb;
+                    it.bytes = bb;
+                    it.dev = p.slot_ptr(r, s);
+                    it.device = p.dev[r];
+                    reads.add(it);
+                    break;
+                }
+        }
+        for (int r = 0; r < 2; ++r) {
+            if (main_n[r] > 0) p.cache[r].note_filled(main_n[r]);
+            if (mtp_n[r] > 0) p.mtp_cache[r].note_filled(mtp_n[r]);
+        }
+        p.peer_layout = kernels::native_expert_layout(cfg.layers[0].gu_type, cfg.layers[0].d_type, p.width, cfg.n_ff_exp);
+        if (cfg.clamp > 0) kernels::native_expert_gateless(p.peer_layout, cfg.clamp);
+        p.peer_kind.assign((size_t) p.pairs, 0);
+        p.peer_ran.assign(P, 0);
+        return true;
+    }
+
     // the CPU pool and its formats
     p.act_stride = cpu::native_act_stride();
     for (const ExpertLayer& el : cfg.layers) {
@@ -112,19 +226,39 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
         reads.add(it);
     }
     reads.planned_ram_bytes += p.ram_total;
-    const size_t tn = p.tab_n();
-    p.owner.assign(tn, kCpu), p.on_gpu.assign(tn, 0), p.slot.assign(tn, -1);
-    p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0);
-    for (int b = 0; b < 2; ++b) p.kept[b].assign((size_t) p.rows_cap, 0);
-    p.quant.assign((size_t) p.rows_cap, 0);
-    p.ids_snap.assign((size_t) p.pairs, -1);
-    p.jobs.resize((size_t) p.pairs);
-    p.job_of.assign((size_t) p.NE, -1);
     return p.size_caches(worker, err);
 }
 
 bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
+    if (!p.peers.empty()) {
+        if (!p.alloc_tables(worker, err)) return false;
+        const uint64_t all = p.all_layers_mask();
+        p.place(worker, all);
+        if (!p.upload(nullptr, nullptr, worker, err, all)) return false;
+        bool synced[2] = {true, true};
+        for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
+        if (!synced[0] || !synced[1]) return refuse(err, "the tables did not upload");
+        for (size_t c = 1; c < p.peers.size(); ++c) {
+            auto pw = std::make_unique<Impl::PeerWorker>();
+            pw->card = (int) c;
+            pw->kind.assign((size_t) p.pairs, 0);
+            Impl::PeerWorker* raw = pw.get();
+            pw->th = std::thread([&p, raw] { p.peer_worker_loop(*raw); });
+            p.peer_workers.push_back(std::move(pw));
+        }
+        p.server = std::thread([&p] { p.serve(); });
+        int64_t n[3] = {0, 0, 0};
+        for (const uint8_t o : p.owner) ++n[o];
+        uint64_t peer_bytes = 0;
+        for (uint64_t b : p.peer_byte_count) peer_bytes += b;
+        basalt::log::info("basalt mistral5",
+                          "tensor-mode experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
+                          "(%zu peer GPU(s), %.1f GiB peer VRAM, 0.0 GiB RAM tier)",
+                          (long long) n[0], p.dev[0], (long long) n[1], p.dev[1], (long long) n[2],
+                          p.peers.size(), (double) peer_bytes / 1073741824.0);
+        return true;
+    }
     p.pins = core::pin_ram_spans(p.ram, /*mapped=*/false);
     p.pinned.assign((size_t) p.NL, 0);
     int unpinned = 0;
@@ -177,6 +311,24 @@ const uint8_t* TpExpertStore::resident_dev(int rank, int l, int e) const {
 }
 const uint8_t* TpExpertStore::host_blob(int l, int e) const { return impl_->host_blob(l, e); }
 bool TpExpertStore::host_pinned(int l, int) const { return (size_t) l < impl_->pinned.size() && impl_->pinned[(size_t) l]; }
+bool TpExpertStore::has_peers() const { return !impl_->peers.empty(); }
+int TpExpertStore::peer_count() const { return (int) impl_->peers.size(); }
+int TpExpertStore::peer_device(int card) const {
+    return card >= 0 && (size_t) card < impl_->peers.size() ? impl_->peers[(size_t) card]->device() : -1;
+}
+int TpExpertStore::peer_card(int l, int e) const {
+    const Impl& p = *impl_;
+    const size_t idx = (size_t) l * p.NE + e;
+    return idx < p.peer_card_map.size() ? (int) p.peer_card_map[idx] : -1;
+}
+const uint8_t* TpExpertStore::peer_blob(int l, int e) const {
+    const Impl& p = *impl_;
+    const size_t idx = (size_t) l * p.NE + e;
+    if (idx >= p.peer_card_map.size()) return nullptr;
+    const int c = p.peer_card_map[idx];
+    const int32_t s = p.peer_slot_map[idx];
+    return c >= 0 && s >= 0 ? p.peers[(size_t) c]->slot_ptr(s) : nullptr;
+}
 
 bool TpExpertStore::begin_window(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
@@ -424,6 +576,14 @@ std::string TpExpertStore::info_words(const char* kv_str) const {
                     " ram_experts_mib=" + std::to_string(ram_bytes() >> 20) + " " + program::spill_words(spill);
     return kv_str && *kv_str ? s + " " + kv_str : s;
 }
-std::vector<model::ModelSession::CardExperts> TpExpertStore::experts_by_card() const { return {{impl_->dev[0], gpu_slots(0), gpu_bytes(0)}, {impl_->dev[1], gpu_slots(1), gpu_bytes(1)}}; }
+std::vector<model::ModelSession::CardExperts> TpExpertStore::experts_by_card() const {
+    std::vector<model::ModelSession::CardExperts> out = {
+        {impl_->dev[0], gpu_slots(0), gpu_bytes(0)},
+        {impl_->dev[1], gpu_slots(1), gpu_bytes(1)},
+    };
+    for (size_t c = 0; c < impl_->peers.size(); ++c)
+        out.push_back({impl_->peers[c]->device(), impl_->peer_slot_count[c], impl_->peer_byte_count[c]});
+    return out;
+}
 
 }  // namespace basalt::models::mistral5

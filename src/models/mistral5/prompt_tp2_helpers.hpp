@@ -5,6 +5,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/router.hpp"
@@ -41,6 +42,8 @@ struct TpStaged {
     const uint8_t* host = nullptr;
     uint64_t bytes = 0;
     bool batch = false;
+    const uint8_t* peer = nullptr;  // device pointer on peer GPU (when host == nullptr)
+    int8_t card = -1;               // peer index in TpExpertStore
 };
 
 struct TpRankPf {
@@ -71,6 +74,12 @@ struct TpRankPf {
     uint8_t* pf_mask = nullptr;
     uint8_t* staging = nullptr;
     int stage_n = 0;
+    uint8_t* bounce_host = nullptr;       // peer-backed TP=2: persistent pinned portable [2 * cap * slot]
+    size_t bounce_cap_bytes = 0;
+    std::vector<int> bounce_devs;         // [peer_count] CUDA device IDs
+    std::vector<cudaStream_t> bounce_st;  // [peer_count] D2H streams on peer devices (null if unused by this rank)
+    std::vector<cudaEvent_t> bounce_out;  // [peer_count * 2] D2H completion events per half
+    bool bounce_batch_ok = true;
     std::vector<std::vector<TpStaged>> ram;
     std::vector<void*> pass_streams;
     std::vector<int32_t*> pass_io;
@@ -251,7 +260,26 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
     return cudaSuccess;
 }
 
+inline void destroy_rank_bounce(TpRankPf& p) {
+    for (size_t c = 0; c < p.bounce_st.size(); ++c) {
+        if (!p.bounce_st[c]) continue;
+        const core::OnDevice there(p.bounce_devs[c]);
+        cudaStreamSynchronize(p.bounce_st[c]);
+        cudaStreamDestroy(p.bounce_st[c]);
+        if (p.bounce_out[c * 2]) cudaEventDestroy(p.bounce_out[c * 2]);
+        if (p.bounce_out[c * 2 + 1]) cudaEventDestroy(p.bounce_out[c * 2 + 1]);
+    }
+    p.bounce_st.clear(); p.bounce_out.clear(); p.bounce_devs.clear();
+    if (p.bounce_host) cudaFreeHost(p.bounce_host);
+    p.bounce_host = nullptr; p.bounce_cap_bytes = 0;
+}
+
 inline void free_rank_pf(TpRankPf& p) {
+    for (size_t c = 0; c < p.bounce_st.size(); ++c) {
+        if (!p.bounce_st[c]) continue;
+        const core::OnDevice there(p.bounce_devs[c]);
+        cudaStreamSynchronize(p.bounce_st[c]);
+    }
     if (p.blas) cublasSetWorkspace((cublasHandle_t) p.blas, nullptr, 0);
     for (void* ptr : p.bufs) cudaFree(ptr);
     p.bufs.clear();
@@ -395,16 +423,47 @@ inline void issue_rank_pf(const Mistral5Model& m, TpRankPf& p, int l) {
     const int b = l & 1;
     const uint64_t slot = m.stage_slot();
     cudaStreamWaitEvent(p.copy, p.done[b], 0);
-    auto flush_batch = [&] {
+    auto flush_batch = [&](cudaMemcpyKind kind, cudaStream_t st, bool& bok) {
         if (p.batch_dst.empty()) return;
-        if (!(p.batch_ok && core::memcpy_batch_async(p.batch_dst, p.batch_src, p.batch_len, p.copy))) {
-            p.batch_ok = false;
+        if (!(bok && core::memcpy_batch_async(p.batch_dst, p.batch_src, p.batch_len, st))) {
+            bok = false;
             for (size_t i = 0; i < p.batch_dst.size(); ++i)
-                cudaMemcpyAsync(p.batch_dst[i], p.batch_src[i], p.batch_len[i], cudaMemcpyHostToDevice, p.copy);
+                cudaMemcpyAsync(p.batch_dst[i], p.batch_src[i], p.batch_len[i], kind, st);
         }
         p.batch_dst.clear(); p.batch_src.clear(); p.batch_len.clear();
     };
+    if (p.bounce_host && !p.bounce_st.empty()) {
+        const size_t nc = p.bounce_st.size();
+        std::vector<uint8_t> used(nc, 0);
+        for (const TpStaged& x : p.ram[(size_t) l])
+            if (!x.host && x.card >= 0 && (size_t) x.card < nc) used[(size_t) x.card] = 1;
+        for (size_t c = 0; c < nc; ++c) {
+            if (!used[c] || !p.bounce_st[c]) continue;
+            const core::OnDevice there(p.bounce_devs[c]);
+            cudaStreamWaitEvent(p.bounce_st[c], p.copied[b], 0);
+            for (const TpStaged& x : p.ram[(size_t) l]) {
+                if (x.host || x.card != (int) c) continue;
+                p.batch_dst.push_back(p.bounce_host + ((size_t) b * p.stage_n + x.k) * slot);
+                p.batch_src.push_back(x.peer);
+                p.batch_len.push_back(x.bytes);
+            }
+            flush_batch(cudaMemcpyDeviceToHost, p.bounce_st[c], p.bounce_batch_ok);
+            cudaEventRecord(p.bounce_out[c * 2 + b], p.bounce_st[c]);
+        }
+        for (size_t c = 0; c < nc; ++c) {
+            if (!used[c] || !p.bounce_st[c]) continue;
+            cudaStreamWaitEvent(p.copy, p.bounce_out[c * 2 + b], 0);
+            for (const TpStaged& x : p.ram[(size_t) l]) {
+                if (x.host || x.card != (int) c) continue;
+                p.batch_dst.push_back(p.staging + ((size_t) b * p.stage_n + x.k) * slot);
+                p.batch_src.push_back(p.bounce_host + ((size_t) b * p.stage_n + x.k) * slot);
+                p.batch_len.push_back(x.bytes);
+            }
+            flush_batch(cudaMemcpyHostToDevice, p.copy, p.batch_ok);
+        }
+    }
     for (const TpStaged& x : p.ram[(size_t) l]) {
+        if (!x.host) continue;
         uint8_t* to = p.staging + ((size_t) b * p.stage_n + x.k) * slot;
         if (x.batch) {
             p.batch_dst.push_back(to); p.batch_src.push_back(x.host); p.batch_len.push_back(x.bytes);
@@ -412,7 +471,7 @@ inline void issue_rank_pf(const Mistral5Model& m, TpRankPf& p, int l) {
             cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, p.copy);
         }
     }
-    flush_batch();
+    flush_batch(cudaMemcpyHostToDevice, p.copy, p.batch_ok);
     cudaEventRecord(p.copied[b], p.copy);
 }
 

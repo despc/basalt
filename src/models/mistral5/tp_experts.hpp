@@ -43,6 +43,7 @@ public:
     struct Config {
         int dev0 = 0;
         int dev1 = 1;
+        std::vector<int> peer_devs;  ///< optional peer GPUs holding the cold expert store (replaces RAM tier + CPU pool)
         int n_layers = 0;        ///< 28 (no MTP) or 29 (with MTP as last layer)
         int n_moe = 0;           ///< 28 main routed layers
         int n_expert = 512;
@@ -90,10 +91,15 @@ public:
     const unsigned long long* ring_tab_r0(int layer) const;
     const uint8_t* own_mask(int rank, int layer) const;
 
-    /// Prefill helpers: current residency & RAM blob views.
+    /// Prefill helpers: current residency & RAM/peer blob views.
     const uint8_t* resident_dev(int rank, int l, int e) const;
     const uint8_t* host_blob(int l, int e) const;
     bool host_pinned(int l, int e) const;
+    bool has_peers() const;
+    int peer_count() const;
+    int peer_device(int card) const;
+    int peer_card(int l, int e) const;
+    const uint8_t* peer_blob(int l, int e) const;
 
     /// Decode window lifecycle:
     /// 1. Settles prior promotion copies on both GPUs, rebuilds & uploads tables to st0 (on dev0) & st1 (on dev1

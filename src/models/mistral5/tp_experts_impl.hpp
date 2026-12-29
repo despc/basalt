@@ -11,10 +11,12 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -123,6 +125,29 @@ struct TpExpertStore::Impl {
     bool sparse_down_on = false;
     size_t down_off = 0, down_bytes = 0;
     std::unique_ptr<cpu::ExpertPool> pool;
+    // optional peer GPUs holding the cold expert store (hybrid TP=2 + Peer mode; no RAM tier or CPU pool)
+    std::vector<std::unique_ptr<core::PeerExperts>> peers;
+    std::vector<int8_t> peer_card_map;      // [NL * NE] -> peer index (0..P-1) or -1
+    std::vector<int32_t> peer_slot_map;     // [NL * NE] -> slot index on that peer or -1
+    std::vector<int64_t> peer_slot_count;   // [P]
+    std::vector<uint64_t> peer_byte_count;  // [P]
+    kernels::NativeExpertLayout peer_layout{};
+    std::vector<int32_t> peer_kind;         // [pairs] for peer card 0 (run on server thread)
+    std::vector<uint8_t> peer_ran;          // [P]
+    struct PeerWorker {
+        int card = 0;
+        std::vector<int32_t> kind;
+        int layer = 0, rows = 0;
+        std::atomic<uint64_t> go{0}, done{0};
+        std::atomic<bool> stop{false}, napping{false};
+        std::atomic<uint32_t> wakes{0};
+        std::mutex nap_mu;
+        std::condition_variable nap_cv;
+        std::thread th;
+    };
+    std::vector<std::unique_ptr<PeerWorker>> peer_workers;  // dedicated persistent threads for peer cards c >= 1
+    uint64_t peer_gen = 0;
+    uint8_t* refill_bounce = nullptr;                       // persistent pinned portable [64 * slot_bytes] for peer refill
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
@@ -139,6 +164,14 @@ struct TpExpertStore::Impl {
             { std::lock_guard<std::mutex> lk(nap_mu); nap_cv.notify_all(); }
             server.join();
         }
+        for (auto& pw : peer_workers) {
+            if (!pw) continue;
+            pw->stop.store(true, std::memory_order_seq_cst);
+            { std::lock_guard<std::mutex> lk(pw->nap_mu); pw->nap_cv.notify_all(); }
+            if (pw->th.joinable()) pw->th.join();
+        }
+        peer_workers.clear();
+        peers.clear();
         for (int r = 0; r < 2; ++r) {
             const core::OnDevice on(dev[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
@@ -152,7 +185,8 @@ struct TpExpertStore::Impl {
             mtp_cache[r].close();
         }
         for (void* h : {(void*) h_tab[0], (void*) h_tab[1], (void*) h_ring, (void*) h_mask[0], (void*) h_mask[1],
-                        (void*) h_log[0], (void*) h_log[1], (void*) bell, (void*) x_m, (void*) ids_m, (void*) out_m})
+                        (void*) h_log[0], (void*) h_log[1], (void*) bell, (void*) x_m, (void*) ids_m, (void*) out_m,
+                        (void*) refill_bounce})
             if (h) cudaFreeHost(h);
         if (acts) platform::free_aligned(acts);
         if (pins.size() == ram.size())
@@ -162,7 +196,9 @@ struct TpExpertStore::Impl {
     size_t tab_n() const { return (size_t) NL * NE; }
     int ranked(int l, int r) const { return rank.empty() ? r : rank[(size_t) l * NE + r]; }
     uint64_t blob_bytes(int l) const { return cfg.layers[(size_t) l].blob_bytes; }
-    const uint8_t* host_blob(int l, int e) const { return ram[(size_t) l].data() + (size_t) e * blob_bytes(l); }
+    const uint8_t* host_blob(int l, int e) const {
+        return (size_t) l < ram.size() ? ram[(size_t) l].data() + (size_t) e * blob_bytes(l) : nullptr;
+    }
     bool is_mtp_slot(int r, int32_t s) const { return mtp && s >= main_slots[r]; }
     bool live(int r, int32_t s) const {
         if (s < 0) return false;
@@ -388,7 +424,7 @@ struct TpExpertStore::Impl {
             for (const int e : uniq) {
                 const size_t idx = (size_t) l * NE + e;
                 core::policy::count_look(looks[idx]);
-                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] &&
+                if (peers.empty() && owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] &&
                     core::policy::count_use(uses[idx], kAdmitUses))
                     cand.push_back(e);
             }
@@ -416,11 +452,103 @@ struct TpExpertStore::Impl {
         for (int b = 0; b < 2; ++b) log_closed[b] = log_rows[b] > 0;
     }
 
-    // ---- the doorbell: rank 0's CPU pool computes the pairs whose expert is in RAM -------------------------------------
+    // ---- the doorbell: rank 0's CPU pool (or peer GPUs) computes the pairs off R0/R1 ----------------------------------
+
+    void peer_worker_loop(PeerWorker& pw) {
+        auto* peer = peers[(size_t) pw.card].get();
+        if (const cudaError_t ce = cudaSetDevice(peer->device()); ce != cudaSuccess) {
+            fail(std::string("selecting peer worker: ") + cudaGetErrorString(ce));
+            return;
+        }
+        uint64_t last = 0;
+        auto busy = std::chrono::steady_clock::now();
+        uint32_t seen = pw.wakes.load(std::memory_order_relaxed), spins = 0;
+        for (;;) {
+            const uint64_t g = pw.go.load(std::memory_order_acquire);
+            if (g != last) {
+                last = g;
+                std::string err;
+                if (!peer->launch_layout(pw.layer, peer_layout, x_m, ids_m, pw.rows, k, pw.kind.data(), err, out_m) ||
+                    !peer->finish(out_m, err)) {
+                    fail("peer GPU " + std::to_string(peer->device()) + ": " + err);
+                }
+                pw.done.store(g, std::memory_order_release);
+                busy = std::chrono::steady_clock::now();
+                spins = 0;
+                continue;
+            }
+            if (pw.stop.load(std::memory_order_relaxed)) return;
+            basalt::platform::cpu_relax();
+            if ((++spins & 63u) != 0) continue;
+            const auto now = std::chrono::steady_clock::now();
+            if (const uint32_t wk = pw.wakes.load(std::memory_order_acquire); wk != seen) seen = wk, busy = now;
+            if (now - busy < kSpin) continue;
+            std::unique_lock<std::mutex> lk(pw.nap_mu);
+            pw.napping.store(true, std::memory_order_seq_cst);
+            pw.nap_cv.wait_for(lk, kNap, [&] {
+                return pw.wakes.load(std::memory_order_seq_cst) != seen || pw.stop.load(std::memory_order_relaxed) ||
+                       pw.go.load(std::memory_order_acquire) != last;
+            });
+            pw.napping.store(false, std::memory_order_relaxed);
+        }
+    }
 
     void run(int layer, int rows) {
         const size_t base = (size_t) layer * NE;
         const int n_pairs = rows * k;
+        if (!peers.empty()) {
+            std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
+            const uint64_t gen = !peer_workers.empty() ? ++peer_gen : 0;
+            // Dispatch peer cards c >= 1 onto their dedicated spinning threads first (parallel across all peer GPUs).
+            for (size_t ci = peers.size(); ci-- > 1;) {
+                auto& pw = *peer_workers[ci - 1];
+                bool any = false;
+                for (int p = 0; p < n_pairs; ++p) {
+                    const int e = std::atomic_ref<int32_t>(ids_m[p]).load(std::memory_order_relaxed);
+                    pw.kind[(size_t) p] =
+                        (e >= 0 && e < NE && !on_gpu[base + e] && peer_card_map[base + e] == (int8_t) ci) ? 2 : 0;
+                    any = any || pw.kind[(size_t) p] == 2;
+                }
+                if (!any) continue;
+                pw.layer = layer;
+                pw.rows = rows;
+                pw.go.store(gen, std::memory_order_release);
+                if (pw.napping.load(std::memory_order_seq_cst)) {
+                    std::lock_guard<std::mutex> lk(pw.nap_mu);
+                    pw.nap_cv.notify_one();
+                }
+                peer_ran[ci] = 1;
+            }
+            // Peer card 0 runs on this thread (already permanently set to peers[0]->device()).
+            {
+                bool any = false;
+                for (int p = 0; p < n_pairs; ++p) {
+                    const int e = std::atomic_ref<int32_t>(ids_m[p]).load(std::memory_order_relaxed);
+                    peer_kind[(size_t) p] =
+                        (e >= 0 && e < NE && !on_gpu[base + e] && peer_card_map[base + e] == 0) ? 2 : 0;
+                    any = any || peer_kind[(size_t) p] == 2;
+                }
+                if (any) {
+                    std::string err;
+                    if (!peers[0]->launch_layout(layer, peer_layout, x_m, ids_m, rows, k, peer_kind.data(), err, out_m)) {
+                        fail("peer GPU " + std::to_string(peers[0]->device()) + ": " + err);
+                    } else {
+                        peer_ran[0] = 1;
+                    }
+                }
+            }
+            if (peer_ran[0]) {
+                std::string err;
+                if (!peers[0]->finish(out_m, err))
+                    fail("peer GPU " + std::to_string(peers[0]->device()) + ": " + err);
+            }
+            for (size_t c = 1; c < peers.size(); ++c) {
+                if (!peer_ran[c]) continue;
+                auto& pw = *peer_workers[c - 1];
+                while (pw.done.load(std::memory_order_acquire) != gen) basalt::platform::cpu_relax();
+            }
+            return;
+        }
         for (int p = 0; p < n_pairs; ++p)
             ids_snap[(size_t) p] = std::atomic_ref<int32_t>(ids_m[p]).load(std::memory_order_relaxed);
         std::fill(job_of.begin(), job_of.end(), -1);
@@ -447,6 +575,13 @@ struct TpExpertStore::Impl {
     }
 
     void serve() {
+        if (!peers.empty()) {
+            if (const cudaError_t ce = cudaSetDevice(peers[0]->device()); ce != cudaSuccess) {
+                fail(std::string("selecting peer GPU ") + std::to_string(peers[0]->device()) + ": " +
+                     cudaGetErrorString(ce));
+                return;
+            }
+        }
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done);
         auto busy = std::chrono::steady_clock::now();
         uint32_t seen = wakes.load(std::memory_order_relaxed), spins = 0;
@@ -477,6 +612,14 @@ struct TpExpertStore::Impl {
     void wake() {
         wakes.fetch_add(1, std::memory_order_seq_cst);
         if (napping.load(std::memory_order_seq_cst)) { std::lock_guard<std::mutex> lk(nap_mu); nap_cv.notify_one(); }
+        for (auto& pw : peer_workers) {
+            if (!pw) continue;
+            pw->wakes.fetch_add(1, std::memory_order_seq_cst);
+            if (pw->napping.load(std::memory_order_seq_cst)) {
+                std::lock_guard<std::mutex> lk(pw->nap_mu);
+                pw->nap_cv.notify_one();
+            }
+        }
     }
 
     bool free_bytes(TpWorker& worker, uint64_t out[2]) {
@@ -644,6 +787,75 @@ struct TpExpertStore::Impl {
     }
 
     bool fill(TpWorker& worker, const std::vector<int32_t> slots[2], std::string& err) {
+        if (!peers.empty()) {
+            constexpr size_t kPerRank = 32;
+            if (!refill_bounce &&
+                !cuda_ok(cudaHostAlloc((void**) &refill_bounce, 2 * kPerRank * (size_t) cfg.slot_bytes,
+                                       cudaHostAllocPortable),
+                         "peer refill bounce", err))
+                return false;
+            bool ok = true;
+            std::string e;
+            size_t idx[2] = {0, 0};
+            int64_t filled_main[2] = {0, 0}, filled_mtp[2] = {0, 0};
+            while ((idx[0] < slots[0].size() || idx[1] < slots[1].size()) && ok) {
+                struct Item { int32_t s; uint64_t bb; uint8_t* buf; };
+                std::vector<Item> batch[2];
+                batch[0].reserve(kPerRank);
+                batch[1].reserve(kPerRank);
+                std::vector<uint8_t> used_peer(peers.size(), 0);
+                for (int r = 0; r < 2 && ok; ++r) {
+                    while (idx[r] < slots[r].size() && batch[r].size() < kPerRank) {
+                        const int32_t s = slots[r][idx[r]++];
+                        const int l = slot_layer[r][(size_t) s], x = slot_exp[r][(size_t) s];
+                        if (x < 0) continue;
+                        const size_t flat = (size_t) l * NE + x;
+                        const int c = peer_card_map[flat];
+                        const int32_t ps = peer_slot_map[flat];
+                        if (c < 0 || ps < 0) {
+                            e = "missing peer backing for expert " + std::to_string(x) + " of layer " + std::to_string(l);
+                            ok = false;
+                            break;
+                        }
+                        const uint64_t bb = blob_bytes(l);
+                        uint8_t* dst_h = refill_bounce + ((size_t) r * kPerRank + batch[r].size()) * (size_t) cfg.slot_bytes;
+                        peers[(size_t) c]->slot_out(ps, dst_h, 0, bb);
+                        used_peer[(size_t) c] = 1;
+                        batch[r].push_back({s, bb, dst_h});
+                        ++(is_mtp_slot(r, s) ? filled_mtp[r] : filled_main[r]);
+                    }
+                }
+                if (!ok || (batch[0].empty() && batch[1].empty())) break;
+                for (size_t c = 0; c < peers.size() && ok; ++c)
+                    if (used_peer[c] && !peers[c]->read_wait(e)) ok = false;
+                if (!ok) break;
+                bool ok_r[2] = {true, true};
+                std::string er[2];
+                auto h2d = [&](int r) {
+                    if (batch[r].empty()) return;
+                    std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;
+                    dsts.reserve(batch[r].size()); srcs.reserve(batch[r].size()); lens.reserve(batch[r].size());
+                    for (const Item& it : batch[r]) {
+                        dsts.push_back(slot_ptr(r, it.s));
+                        srcs.push_back(it.buf);
+                        lens.push_back((size_t) it.bb);
+                    }
+                    if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
+                        for (size_t i = 0; i < dsts.size() && ok_r[r]; ++i)
+                            ok_r[r] = cuda_ok(cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, copy_st[r]),
+                                              "peer refill H2D", er[r]);
+                    if (ok_r[r]) ok_r[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "peer refill sync", er[r]);
+                };
+                worker.run_pair([&] { const core::OnDevice on(dev[0]); h2d(0); }, [&] { h2d(1); });
+                if (!ok_r[0] || !ok_r[1]) { ok = false; e = !ok_r[0] ? er[0] : er[1]; }
+            }
+            for (int r = 0; r < 2; ++r) {
+                if (ok && filled_main[r] > 0) cache[r].note_filled(filled_main[r]);
+                if (ok && filled_mtp[r] > 0) mtp_cache[r].note_filled(filled_mtp[r]);
+            }
+            if (!ok) return refuse(err, "peer refill: " + e);
+            return true;
+        }
         bool ok[2] = {true, true}; std::string e[2];
         auto go = [&](int r) {
             std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;

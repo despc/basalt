@@ -376,9 +376,9 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
                                : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"
                                : (g.cc_major == 7 && g.cc_minor == 0) ? "-DPEER_VOLTA=ON"
                                                                       : std::string();
-        if (mode == GpuMode::Peer) {
+        if (mode == GpuMode::Peer || (mode == GpuMode::Tensor && idx >= 2)) {
             if (!gpu_peer_supported(g))
-                return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
+                return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) +
                               (!flag.empty() ? "; peer takes " + arch_name(g) + " in a " + flag + " build"
                                              : "; peer runs on " + core::cuda_cc_name() + " cards"));
         } else if (!gpu_main_supported(g)) {
