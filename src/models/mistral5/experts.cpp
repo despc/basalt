@@ -30,8 +30,8 @@ namespace {
 // Step-0 RAM fallback pays off when the drafter has most experts off-card and the card's attention and shared MLP hide
 // most of the host round-trip. Larger cards finish the GPU side sooner and expose the CPU wait.
 constexpr int kDraftRamMaxSms = 96;
-// The copies a window carries at most when a prompt's loan comes back: about 4 ms of a PCIe 5.0 x8 link, less than a window.
-constexpr int kRefillCopies = 32;
+// The copies a window carries at most when a prompt's loan comes back: ~128 experts restores a 3000-slot tier in ~24 windows.
+constexpr int kRefillCopies = 128;
 }  // namespace
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
@@ -89,6 +89,16 @@ struct TierExperts::Impl {
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
+    struct PeerWorker {
+        int card = 0;
+        std::vector<int32_t> kind;
+        int layer = 0, rows = 0;
+        std::atomic<uint64_t> go{0}, done{0};
+        core::DoorbellNap nap;
+        std::thread th;
+    };
+    std::vector<std::unique_ptr<PeerWorker>> peer_workers;   // dedicated persistent threads for peer cards c >= 1
+    uint64_t peer_gen = 0;
     std::thread server;
     core::DoorbellNap nap;
     mutable std::mutex err_mu;
@@ -99,6 +109,11 @@ struct TierExperts::Impl {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
             nap.request_stop();
             server.join();
+        }
+        for (auto& pw : peer_workers) {
+            if (!pw) continue;
+            pw->nap.request_stop();
+            if (pw->th.joinable()) pw->th.join();
         }
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
@@ -135,6 +150,37 @@ struct TierExperts::Impl {
         if (!all) fail(err);
     }
 
+    void peer_worker_loop(PeerWorker& pw) {
+        auto* peer = tier->peers()[(size_t) pw.card].get();
+        if (const cudaError_t ce = cudaSetDevice(peer->device()); ce != cudaSuccess) {
+            fail(std::string("selecting peer worker: ") + cudaGetErrorString(ce));
+            return;
+        }
+        uint64_t last = 0;
+        auto busy = std::chrono::steady_clock::now();
+        uint32_t seen = pw.nap.wakes_relaxed(), spins = 0;
+        for (;;) {
+            const uint64_t g = pw.go.load(std::memory_order_acquire);
+            if (g != last) {
+                last = g;
+                std::string err;
+                if (!peer->launch_layout(pw.layer, layout, x_m, ids_m, pw.rows, k, pw.kind.data(), err, out_m) ||
+                    !peer->finish(out_m, err)) {
+                    fail("the second card: " + err);
+                }
+                pw.done.store(g, std::memory_order_release);
+                busy = std::chrono::steady_clock::now();
+                spins = 0;
+                continue;
+            }
+            if (pw.nap.stopped()) return;
+            basalt::platform::cpu_relax();
+            if ((++spins & 63u) != 0) continue;
+            pw.nap.wait_idle(seen, busy, std::chrono::steady_clock::now(),
+                             [&] { return pw.go.load(std::memory_order_acquire) != last; });
+        }
+    }
+
     // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
     // cpu::MAXT, into the mapped rows of their pairs.
     void run(int layer, int rows, bool peer_only) {
@@ -145,22 +191,41 @@ struct TierExperts::Impl {
         const auto& ps = tier->peers();
         bool peer_on = false;
         std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
-        for (size_t ci = ps.size(); ci-- > 0;) {
-            const size_t c = ci;
+        const uint64_t gen = !peer_workers.empty() ? ++peer_gen : 0;
+        // Dispatch peer cards c >= 1 onto their dedicated spinning threads first (Volta peers start immediately, in parallel).
+        for (size_t ci = ps.size(); ci-- > 1;) {
+            auto& pw = *peer_workers[ci - 1];
             bool any = false;
             for (int p = 0; p < n; ++p) {
                 const int e = ids_m[p];
-                kind[p] = e >= 0 && e < n_expert && on_peer[base + e] && peer_card[base + e] == (int8_t) c ? 2 : 0;
-                any = any || kind[p] == 2;
+                pw.kind[p] = e >= 0 && e < n_expert && on_peer[base + e] && peer_card[base + e] == (int8_t) ci ? 2 : 0;
+                any = any || pw.kind[p] == 2;
             }
             if (!any) continue;
-            std::string err;
-            if (!ps[c]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
-                fail("the second card: " + err);
-                return;
-            }
-            peer_ran[c] = 1;
+            pw.layer = layer;
+            pw.rows = rows;
+            pw.go.store(gen, std::memory_order_release);
+            if (pw.nap.napping()) pw.nap.wake();
+            peer_ran[ci] = 1;
             peer_on = true;
+        }
+        // Peer card 0 runs on this thread (already permanently set to ps[0]->device()).
+        if (!ps.empty()) {
+            bool any = false;
+            for (int p = 0; p < n; ++p) {
+                const int e = ids_m[p];
+                kind[p] = e >= 0 && e < n_expert && on_peer[base + e] && peer_card[base + e] == 0 ? 2 : 0;
+                any = any || kind[p] == 2;
+            }
+            if (any) {
+                std::string err;
+                if (!ps[0]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+                    fail("the second card: " + err);
+                } else {
+                    peer_ran[0] = 1;
+                    peer_on = true;
+                }
+            }
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
@@ -210,9 +275,16 @@ struct TierExperts::Impl {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
         }
-        for (size_t c = 0; peer_on && c < ps.size(); ++c) {
-            std::string err;
-            if (peer_ran[c] && !ps[c]->finish(out_m, err)) fail("the second card: " + err);
+        if (peer_on) {
+            if (peer_ran[0]) {
+                std::string err;
+                if (!ps[0]->finish(out_m, err)) fail("the second card: " + err);
+            }
+            for (size_t c = 1; c < ps.size(); ++c) {
+                if (!peer_ran[c]) continue;
+                auto& pw = *peer_workers[c - 1];
+                while (pw.done.load(std::memory_order_acquire) != gen) basalt::platform::cpu_relax();
+            }
         }
     }
 
@@ -507,6 +579,17 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
                                       tier.spill().experts != 0, core::current_device_integrated(), n_layers, g.n_moe,
                                       g.n_expert, copy_blob, uniform_blobs};
     if (decode_copies_eligible(copy_cfg)) p.copies.enable(copy_blob);
+    if (tier.peers().size() > 1) {
+        p.peer_workers.resize(tier.peers().size() - 1);
+        for (size_t c = 1; c < tier.peers().size(); ++c) {
+            auto pw = std::make_unique<Impl::PeerWorker>();
+            pw->card = (int) c;
+            pw->kind.assign((size_t) p.pairs, 0);
+            Impl::PeerWorker* raw = pw.get();
+            pw->th = std::thread([&p, raw] { p.peer_worker_loop(*raw); });
+            p.peer_workers[c - 1] = std::move(pw);
+        }
+    }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.server = std::thread([&p] { p.serve(); });
     if (!p.off)

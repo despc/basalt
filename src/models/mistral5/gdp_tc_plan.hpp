@@ -47,9 +47,9 @@ inline bool gdp_tc_can_own(uint64_t spare, uint64_t own_bytes) {
     return own_bytes > 0 && spare >= own_bytes;
 }
 
-/// Bytes to take from the tail of a protected loan when owned VRAM is unavailable; returns 0 on tight unprotected loans.
-inline uint64_t gdp_tc_loan_take(bool protect, uint64_t loan, uint64_t aligned_bytes) {
-    return protect && aligned_bytes > 0 && loan >= aligned_bytes ? aligned_bytes : 0;
+/// Bytes to take from the tail of the unused loan prefix when owned VRAM is unavailable.
+inline uint64_t gdp_tc_loan_take(bool /*protect*/, uint64_t loan, uint64_t aligned_bytes) {
+    return aligned_bytes > 0 && loan >= aligned_bytes ? aligned_bytes : 0;
 }
 
 enum class GdpTcMode {
