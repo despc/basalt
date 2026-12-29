@@ -6,12 +6,12 @@
 
 const BENCH_ORDER = ["conv", "struct", "prose", "prefill"];
 const BENCH_PROMPTS = {
-  conv: "Explain how a B-tree differs from an LSM tree, with a worked example of each. About 600 words.",
-  struct: 'Output a JSON array of 200 objects, no prose, no fence. Keys in order: "id" (1..200), "name" ("item_"+id), "category" (cycle alpha,beta,gamma,delta), "value" (id*7), "active" (true if id even), "tags" (["t1","t2"]). Start with [ end with ].',
-  prose: "Write an essay on the Odyssey.",
+  conv: "Explain how a B-tree differs from an LSM tree, with detailed worked examples of inserts, updates, deletes, range scans, compaction strategies, write/read/space amplification math, and pseudocode. Write an exhaustive ~4500-word technical deep dive without summarizing or stopping early.",
+  struct: 'Output a JSON array of 350 objects, no prose, no fence. Keys in order: "id" (1..350), "name" ("item_"+id), "category" (cycle alpha,beta,gamma,delta), "value" (id*7), "active" (true if id even), "tags" (["t1","t2"]). Start with [ end with ].',
+  prose: "Write an exhaustive ~4500-word essay and book-by-book literary analysis of Homer's Odyssey covering all 24 books in rich detail. Do not summarize or stop early.",
 };
-const BENCH_PARAMS = { conv: [1200, 0.6], struct: [8192, 0], prose: [1200, 0.6] };
-const BENCH_FILLER_CHARS = 32700;   // ~16.7k Qwen tokens, the size bench.sh reads from /etc/services
+const BENCH_PARAMS = { conv: [5000, 0.6], struct: [5000, 0], prose: [5000, 0.6] };
+const BENCH_FILLER_CHARS = 233100;   // ~100k Mistral5 tokens (~118k Qwen tokens)
 
 const benchPayload = (id, model) => ({ model, messages: [{ role: "user", content: BENCH_PROMPTS[id] }],
   max_tokens: BENCH_PARAMS[id][0], temperature: BENCH_PARAMS[id][1], chat_template_kwargs: { enable_thinking: false } });
