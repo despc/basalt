@@ -383,7 +383,7 @@ private:
     // ---- peer-compute prefill (PeerShare::Reduce across all peer GPUs, zero-copy in peer VRAM)
     // Crossover against weight-streaming (~1.5s fixed PCIe floor + 80K tok/s Blackwell W4A8) vs ~5.3K tok/s peer-compute:
     // peer-compute wins up to ~9K tokens (1.7x-8x faster); weight-streaming wins for longer prompts (10K-100K+).
-    static constexpr int kPeerComputeMaxRows = 9216;
+    static constexpr int kPeerComputeMaxRows = 65536;
     bool open_peer_shares(int rows);
     void peer_experts_run(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
     bool peer_compute_ = false;

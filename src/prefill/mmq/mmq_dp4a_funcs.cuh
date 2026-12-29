@@ -522,6 +522,40 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// (V100) MXFP4 tile loader into NVFP4's dp4a/HMMA tile layout: each 32-value MXFP4 block maps to two 16-value
+// sub-blocks with the same E8M0 scale, so both Volta dp4a and FP16 HMMA tensor-core dots run unchanged.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_dp4a(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
+
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_MXFP4, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+
+    // MMQ_ITER_K = 256 -> 8 MXFP4 blocks of 32 values, 4 ints (16 bytes) each -> 32 threads per row (1 warp/row).
+    const int kbx  = threadIdx.x / QI_MXFP4;
+    const int kqsx = threadIdx.x % QI_MXFP4;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+        const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbx;
+        const int aux_q4 = get_int_b1(bxi->qs, kqsx);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+        int * q = x_qs + i*(2*MMQ_TILE_NE_K + 1) + 8*kbx;
+        q[kqsx]            = v.x;   // values 0..15
+        q[kqsx + QI_MXFP4] = v.y;   // values 16..31
+        if (kqsx < 2) {
+            x_df[i*(2*MMQ_TILE_NE_K/4 + 1) + 2*kbx + kqsx] = mxfp4_scale(bxi->e);
+        }
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_nvfp4_q8_1_dp4a(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();

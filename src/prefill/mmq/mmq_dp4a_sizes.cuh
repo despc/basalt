@@ -26,17 +26,18 @@
 // the formats that take the dp4a path (BASALT_MMQ_DP4A, defined in mmq.cuh); the others keep the mma path
 static constexpr __host__ __device__ bool ggml_cuda_mmq_dp4a_type(ggml_type type) {
     return BASALT_MMQ_DP4A && (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-                               (BASALT_MMQ_DP4A_NVFP4 && type == GGML_TYPE_NVFP4));
+                               (BASALT_MMQ_DP4A_NVFP4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)));
 }
 
-// the dp4a path's x tile sizes (those of ggml's mmq.cuh, for these four formats only)
+// the dp4a path's x tile sizes (those of ggml's mmq.cuh, for these formats)
 static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml_type type, int I) {
     switch (type) {
         case GGML_TYPE_Q5_1: return MMQ_DP4A_TXS_Q8_1;
         case GGML_TYPE_Q8_0: return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_Q4_K: return MMQ_DP4A_TXS_Q4_K;
         case GGML_TYPE_Q5_K: return MMQ_DP4A_TXS_Q5_K;
-        case GGML_TYPE_NVFP4: return MMQ_DP4A_TXS_NVFP4;
+        case GGML_TYPE_NVFP4:
+        case GGML_TYPE_MXFP4: return MMQ_DP4A_TXS_NVFP4;
         default:             return tile_x_sizes{0, 0, 0};
     }
 }

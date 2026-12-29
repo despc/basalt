@@ -224,7 +224,7 @@ static constexpr __host__ int ggml_cuda_mmq_get_nbytes_shared_x(const ggml_cuda_
 
 static constexpr __host__ __device__ int mmq_hmma_variant(const ggml_type type, const int J, const int V) {
     if (V == 2) return ggml_cuda_mmq_dp4a_type(type) ? 2 : 0;
-    return V == 1 && type == GGML_TYPE_NVFP4 && ggml_cuda_mmq_dp4a_type(type) && J % 16 == 0 ? 1 : 0;
+    return V == 1 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && ggml_cuda_mmq_dp4a_type(type) && J % 16 == 0 ? 1 : 0;
 }
 void mmq_hmma_set(int mode);
 bool mmq_hmma_on();
@@ -281,7 +281,8 @@ template <ggml_type type, int J, bool fallback, int V = 0>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
     if constexpr (mmq_hmma_variant(type, J, V) == 1) {   // (Lapilli, V100) the dp4a loader, the dot on the tensor cores
         return ggml_cuda_mmq_util_funcs(
-            ggml_cuda_mmq_load_tiles_nvfp4_dp4a<type, J, fallback>,
+            type == GGML_TYPE_MXFP4 ? ggml_cuda_mmq_load_tiles_mxfp4_dp4a<type, J, fallback>
+                                    : ggml_cuda_mmq_load_tiles_nvfp4_dp4a<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_nvfp4_q8_1_hmma_tile<type, J, fallback>,
             ggml_cuda_mmq_write_back_hmma<type, J, fallback>);
     } else if constexpr (V != 2 && ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q8_0) {
@@ -307,6 +308,11 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
     } else if constexpr (V != 2 && ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_NVFP4) {
         return ggml_cuda_mmq_util_funcs(
             ggml_cuda_mmq_load_tiles_nvfp4_dp4a<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_nvfp4_q8_1_dp4a<type, J, fallback>,
+            ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
+    } else if constexpr (V != 2 && ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_MXFP4) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_mxfp4_dp4a<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_nvfp4_q8_1_dp4a<type, J, fallback>,
             ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
     } else if constexpr (type == GGML_TYPE_Q2_0) {
