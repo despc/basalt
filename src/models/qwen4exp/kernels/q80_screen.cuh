@@ -163,7 +163,16 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+#else
+            unsigned s = v[i];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+            tot[i] = s;
+#endif
+        }
         unsigned run = 0, row_v = 0;
         int rw = -1;
 #pragma unroll
