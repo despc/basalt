@@ -513,6 +513,39 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     if (!shared_held_ && homes_.ram > 0 && homes_.file > 0 && !ram_class_caps_.empty())
         update_est_ram(tiered_ram_bytes_for(homes_, base_counts_for(per_layer_, homes_.main == 0)));
     if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
+    if (split_.on() && homes_.main == 0 && per_layer_ > 0 && s_.gpus.cards.size() == peers_.size() + 1) {
+        // Main card holds `per_layer_` copy slots seeded with the hottest ranks [0, per_layer_).
+        // Place those shadow-duplicated ranks on slower Volta peers so fast Blackwell peers hold
+        // the hottest *non-duplicated* ranks [per_layer_, per_layer_ + fast_slots) with zero wasted overlap.
+        std::vector<size_t> fast_idx, slow_idx;
+        for (size_t c = 0; c < peers_.size(); ++c) {
+            const int maj = s_.gpus.cards[c + 1].info.cc_major;
+            if (maj > 0 && maj < 8) slow_idx.push_back(c);
+            else fast_idx.push_back(c);
+        }
+        if (!fast_idx.empty() && !slow_idx.empty()) {
+            std::vector<int> fper, sper;
+            for (size_t c : fast_idx) fper.push_back(split_.per[c]);
+            for (size_t c : slow_idx) sper.push_back(split_.per[c]);
+            const core::policy::PeerSplit fs = core::policy::split_homes(fper);
+            const core::policy::PeerSplit ss = core::policy::split_homes(sper);
+            const size_t dup = std::min<size_t>((size_t) std::max<int64_t>(0, per_layer_), ss.card.size());
+            split_.card.clear();
+            split_.at.clear();
+            for (size_t r = 0; r < dup; ++r) {
+                split_.card.push_back((uint8_t) slow_idx[ss.card[r]]);
+                split_.at.push_back(ss.at[r]);
+            }
+            for (size_t r = 0; r < fs.card.size(); ++r) {
+                split_.card.push_back((uint8_t) fast_idx[fs.card[r]]);
+                split_.at.push_back(fs.at[r]);
+            }
+            for (size_t r = dup; r < ss.card.size(); ++r) {
+                split_.card.push_back((uint8_t) slow_idx[ss.card[r]]);
+                split_.at.push_back(ss.at[r]);
+            }
+        }
+    }
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     update_est_ram(plan_home_swaps(p.any_per_expert, est_ram_bytes, p.swap_ram_room));
     ram_places_ = 0;
