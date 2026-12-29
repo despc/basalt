@@ -419,13 +419,6 @@ int Engine::init_prompt() {
             else
                 basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
-        } else {
-            for (const auto& xpe : xpeers) {
-                if (!xpe || !xpe->valid()) continue;
-                std::string xerr;
-                if (!sp.add_peer(xpe.get(), xerr))
-                    basalt::log::warn("basalt serve", "peer GPU %d prefill share skipped: %s", xpe->device(), xerr.c_str());
-            }
         }
         // Keep prompt-split deferral decoupled from PeerShare's buffer cap so layer-split chunks >= kSplitMinChunk
         // keep splitting across cards.
