@@ -274,16 +274,13 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         sp = tp_split_slots(avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
         sp_full = tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
     }
-    // RAM tier omits the top 50% hottest VRAM slots per layer (VRAM-only); cold experts + lendable half stay in RAM.
-    uint64_t cold_ram_total = 0;
+    // Dynamically size RAM backup of the lendable VRAM tail (0..50%) based on free RAM above --ram-reserve-mib.
     if (p.why.empty()) {
-        for (int li = 0; li < ram_layers; ++li) {
-            const int64_t vram_only = (li < (int) sp.counts[0].size() ? sp.counts[0][(size_t) li] / 2 : 0) +
-                                      (li < (int) sp.counts[1].size() ? sp.counts[1][(size_t) li] / 2 : 0);
-            const int64_t ram_n = std::max<int64_t>(0, (int64_t) g.n_expert - vram_only);
-            if (ram_n > 0) cold_ram_total += core::ram_padded(experts[(size_t) li].blob_bytes * (uint64_t) ram_n);
-        }
-        ram_total = cold_ram_total;
+        std::vector<uint64_t> layer_bb((size_t) ram_layers, 0);
+        for (int li = 0; li < ram_layers; ++li) layer_bb[(size_t) li] = experts[(size_t) li].blob_bytes;
+        const uint64_t room = tp_ram_room(req.resident_budget, pin, p.host.pinned, platform::ram_reserve());
+        std::vector<int64_t> backup[2];
+        ram_total = tp_plan_ram_backup(ram_layers, g.n_expert, layer_bb, sp.counts, room, backup);
         if (!tp_ram_fits(ram_total, req.resident_budget, pin, p.host.pinned, platform::ram_reserve(), reason))
             p.why = "mistral5: " + reason;
     }

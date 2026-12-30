@@ -41,6 +41,53 @@ inline bool tp_exact_slots(TpSlotSplit& sp, const int64_t avail[2], int main, in
     return true;
 }
 
+inline uint64_t tp_ram_room(uint64_t budget, uint64_t available, uint64_t pending, uint64_t reserve) {
+    const uint64_t remaining = available > pending ? available - pending : 0;
+    const uint64_t tracking = core::pin_tracking_bytes(pending);
+    uint64_t room = remaining > tracking ? core::ram_tier_room(remaining - tracking, core::plan_reserve(reserve), true) : 0;
+    if (budget && room > budget) room = budget;
+    return room;
+}
+
+// Compute per-layer, per-rank count of colder VRAM slots to back in pinned RAM (0..100% of each rank's VRAM slots)
+// using all available host RAM above --ram-reserve-mib (and --resident-budget-gib).
+inline uint64_t tp_plan_ram_backup(int ram_nl, int n_expert, const std::vector<uint64_t>& layer_blob_bytes,
+                                   const std::vector<int64_t> gpu_counts[2], uint64_t room,
+                                   std::vector<int64_t> backup_out[2]) {
+    for (int r = 0; r < 2; ++r) backup_out[r].assign((size_t) ram_nl, 0);
+    std::vector<int64_t> cold((size_t) ram_nl, 0);
+    uint64_t total = 0;
+    int64_t cap_total = 0;
+    for (int l = 0; l < ram_nl; ++l) {
+        const int64_t g0 = l < (int) gpu_counts[0].size() ? gpu_counts[0][(size_t) l] : 0;
+        const int64_t g1 = l < (int) gpu_counts[1].size() ? gpu_counts[1][(size_t) l] : 0;
+        cold[(size_t) l] = std::max<int64_t>(0, (int64_t) n_expert - g0 - g1);
+        if (cold[(size_t) l] > 0) total += core::ram_padded(layer_blob_bytes[(size_t) l] * (uint64_t) cold[(size_t) l]);
+        cap_total += g0 + g1;
+    }
+    if (total >= room || cap_total <= 0) return total;
+    for (;;) {
+        bool added = false;
+        for (int l = 0; l < ram_nl; ++l) {
+            const uint64_t bb = layer_blob_bytes[(size_t) l];
+            for (int r = 0; r < 2; ++r) {
+                const int64_t lim = l < (int) gpu_counts[r].size() ? gpu_counts[r][(size_t) l] : 0;
+                if (backup_out[r][(size_t) l] >= lim) continue;
+                const int64_t cur_n = cold[(size_t) l] + backup_out[0][(size_t) l] + backup_out[1][(size_t) l];
+                const uint64_t cur_b = cur_n > 0 ? core::ram_padded(bb * (uint64_t) cur_n) : 0;
+                const uint64_t next_b = core::ram_padded(bb * (uint64_t) (cur_n + 1));
+                const uint64_t delta = next_b - cur_b;
+                if (total + delta > room) return total;
+                total += delta;
+                ++backup_out[r][(size_t) l];
+                added = true;
+            }
+        }
+        if (!added) break;
+    }
+    return total;
+}
+
 inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uint64_t pending,
                         uint64_t reserve, std::string& err) {
     if (budget && bytes > budget) {

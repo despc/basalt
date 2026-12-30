@@ -227,11 +227,23 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
             }
     }
 
-    // Allocate RAM tier for cold experts PLUS the lendable half of VRAM slots (bottom 50% per layer) so 100K prefill
-    // lend() does 0 D2H spills and stays 100% pinned H2D. Top 50% hottest VRAM slots are VRAM-only (saving ~11 GiB RAM)
-    // and participate in fast 2-way VRAM<->RAM promote swaps.
+    // Allocate RAM tier for cold experts PLUS as much of the lendable VRAM tail (0..50% per layer) as fits in free host
+    // RAM above --ram-reserve-mib (and --resident-budget-gib). Remaining VRAM slots are VRAM-only and use 2-way swaps.
+    std::vector<uint64_t> layer_bb((size_t) ram_nl, 0);
+    std::vector<int64_t> gpu_cnt[2];
+    for (int r = 0; r < 2; ++r) gpu_cnt[r].assign((size_t) ram_nl, 0);
+    for (int l = 0; l < ram_nl; ++l) {
+        layer_bb[(size_t) l] = p.blob_bytes(l);
+        for (int r = 0; r < 2; ++r) gpu_cnt[r][(size_t) l] = (int64_t) p.lslots[r][(size_t) l].size();
+    }
+    const uint64_t reserve = platform::ram_reserve();
+    const uint64_t room = tp_ram_room(cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging, reserve);
+    std::vector<int64_t> backup[2];
+    (void) tp_plan_ram_backup(ram_nl, p.NE, layer_bb, gpu_cnt, room, backup);
+
     p.ram_slot.assign(tn, -1);
     std::vector<uint8_t> need_ram(tn, 0);
+    int64_t backup_slots = 0, vram_only_slots = 0;
     for (int l = 0; l < ram_nl; ++l) {
         for (int e = 0; e < p.NE; ++e) {
             const size_t idx = (size_t) l * p.NE + e;
@@ -239,7 +251,10 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
         }
         for (int r = 0; r < 2; ++r) {
             const auto& ls = p.lslots[r][(size_t) l];
-            const size_t keep_vram_only = ls.size() / 2;
+            const size_t n_bk = (size_t) std::min<int64_t>(backup[r][(size_t) l], (int64_t) ls.size());
+            const size_t keep_vram_only = ls.size() - n_bk;
+            vram_only_slots += (int64_t) keep_vram_only;
+            backup_slots += (int64_t) n_bk;
             for (size_t i = keep_vram_only; i < ls.size(); ++i) {
                 const int e = p.slot_exp[r][(size_t) ls[i]];
                 if (e >= 0) need_ram[(size_t) l * p.NE + e] = 1;
@@ -257,7 +272,11 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
         if (cnt > 0) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) cnt);
     }
     if (!tp_ram_fits(p.ram_total, cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging,
-                     platform::ram_reserve(), err)) return false;
+                     reserve, err)) return false;
+    basalt::log::info("basalt mistral5",
+                      "tensor-mode RAM sizing: %.2f GiB pinned (%lld VRAM-only, %lld lendable-backed, ram-reserve=%llu MiB)",
+                      (double) p.ram_total / 1073741824.0, (long long) vram_only_slots, (long long) backup_slots,
+                      (unsigned long long) (reserve >> 20));
     const bool huge = !core::pin_reaches_cma(p.ram_total);
     p.ram.resize((size_t) ram_nl);
     const int file = reads.file_fd(cfg.fd);
