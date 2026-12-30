@@ -19,7 +19,7 @@ namespace basalt::models::mistral5::tp_ex_sparse {
 // Permutes every RAM layer's W_down in place into 32-column-major groups BEFORE initial VRAM fill so RAM, GPU 0/1
 // VRAM (native_down_colmajor_sparse_kernel), and prefill staging (moe_mxfp8::Product::colmajor_w4) share the exact
 // same col-major bytes with zero GPU unpermuting anywhere.
-inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const std::vector<uint64_t>& blob_bytes,
+inline bool enable_sparse_down(int NL, int /*NE*/, int width, int n_ff_exp, const std::vector<uint64_t>& blob_bytes,
                                std::vector<core::RamAllocation>& ram, std::vector<kernels::cpu::NativeFmt>& fmt,
                                size_t& down_off_out, size_t& down_bytes_out) {
     if (!(kernels::cpu::cpu_avx512_ok() || kernels::cpu::cpu_avx2_ok()) || !kernels::cpu::mxfp4_sparse_down_fits(width, n_ff_exp))
@@ -40,8 +40,9 @@ inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const st
                 if (l >= NL) break;
                 uint8_t* base = ram[(size_t) l].data();
                 const uint64_t bb = blob_bytes[(size_t) l];
-                for (int e = 0; e < NE; ++e)
-                    kernels::cpu::mxfp4_permute_down_colmajor(base + (size_t) e * bb + up_b, width, n_ff_exp);
+                const size_t cnt = base ? (size_t) (ram[(size_t) l].bytes() / bb) : 0;
+                for (size_t e = 0; e < cnt; ++e)
+                    kernels::cpu::mxfp4_permute_down_colmajor(base + e * bb + up_b, width, n_ff_exp);
             }
         });
     }

@@ -207,28 +207,85 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.act_stride = (p.act_stride + 63) / 64 * 64;
     const cpu::PoolAffinity aff = cfg.pool_affinity_given ? cfg.pool_affinity : cpu::PoolAffinity::All;
     p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
-    // the RAM tier: main MoE layers only (the MTP layer is 100% GPU-resident and refilled from the pack file on demand,
-    // saving ~1.54 GiB of pinned host RAM on 64 GiB machines).
+    // Size VRAM caches first so we know which experts live permanently in VRAM and skip allocating them in RAM.
     const int ram_nl = p.mtp ? p.NM : p.NL;
-    for (int l = 0; l < ram_nl; ++l) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
+    p.ram_total = 0;
+    if (!p.size_caches(worker, err)) return false;
+
+    // Assign hot experts to VRAM slots on GPU 0 and GPU 1 (filled directly from file in attach()).
+    p.init_vram_slots[0].clear();
+    p.init_vram_slots[1].clear();
+    for (int l = 0; l < p.NL; ++l) {
+        size_t used[2] = {0, 0};
+        for (int rr = 0; rr < p.NE; ++rr)
+            for (const int r : {snake(rr), 1 - snake(rr)}) {
+                const std::vector<int32_t>& ls = p.lslots[r][(size_t) l];
+                if (used[r] >= ls.size()) continue;
+                p.assign(l, p.ranked(l, rr), r, ls[used[r]]);
+                p.init_vram_slots[r].push_back(ls[used[r]++]);
+                break;
+            }
+    }
+
+    // Allocate RAM tier for cold experts PLUS the lendable half of VRAM slots (bottom 50% per layer) so 100K prefill
+    // lend() does 0 D2H spills and stays 100% pinned H2D. Top 50% hottest VRAM slots are VRAM-only (saving ~11 GiB RAM)
+    // and participate in fast 2-way VRAM<->RAM promote swaps.
+    p.ram_slot.assign(tn, -1);
+    std::vector<uint8_t> need_ram(tn, 0);
+    for (int l = 0; l < ram_nl; ++l) {
+        for (int e = 0; e < p.NE; ++e) {
+            const size_t idx = (size_t) l * p.NE + e;
+            if (p.owner[idx] == kCpu) need_ram[idx] = 1;
+        }
+        for (int r = 0; r < 2; ++r) {
+            const auto& ls = p.lslots[r][(size_t) l];
+            const size_t keep_vram_only = ls.size() / 2;
+            for (size_t i = keep_vram_only; i < ls.size(); ++i) {
+                const int e = p.slot_exp[r][(size_t) ls[i]];
+                if (e >= 0) need_ram[(size_t) l * p.NE + e] = 1;
+            }
+        }
+    }
+    std::vector<int> ram_count((size_t) ram_nl, 0);
+    for (int l = 0; l < ram_nl; ++l) {
+        int cnt = 0;
+        for (int e = 0; e < p.NE; ++e) {
+            const size_t idx = (size_t) l * p.NE + e;
+            if (need_ram[idx]) p.ram_slot[idx] = cnt++;
+        }
+        ram_count[(size_t) l] = cnt;
+        if (cnt > 0) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) cnt);
+    }
     if (!tp_ram_fits(p.ram_total, cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging,
                      platform::ram_reserve(), err)) return false;
     const bool huge = !core::pin_reaches_cma(p.ram_total);
     p.ram.resize((size_t) ram_nl);
     const int file = reads.file_fd(cfg.fd);
     for (int l = 0; l < ram_nl; ++l) {
-        const uint64_t span = p.blob_bytes(l) * (uint64_t) p.NE;
+        const int cnt = ram_count[(size_t) l];
+        if (cnt == 0) continue;
+        const uint64_t bb = p.blob_bytes(l);
+        const uint64_t span = bb * (uint64_t) cnt;
         if (!p.ram[(size_t) l].allocate(span, true, huge, /*all_devices=*/true))
             return refuse(err, "cannot allocate the RAM expert tier (" + std::to_string(p.ram_total >> 20) + " MiB)");
-        core::LoadItem it;
-        it.file = file;
-        it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset;
-        it.bytes = span;
-        it.host = p.ram[(size_t) l].data();
-        reads.add(it);
+        // Since ram_slot increases monotonically with e, contiguous cold experts map to contiguous RAM & file ranges.
+        int e = 0;
+        while (e < p.NE) {
+            const int32_t rs = p.ram_slot[(size_t) l * p.NE + e];
+            if (rs < 0) { ++e; continue; }
+            int e1 = e + 1;
+            while (e1 < p.NE && p.ram_slot[(size_t) l * p.NE + e1] == rs + (e1 - e)) ++e1;
+            core::LoadItem it;
+            it.file = file;
+            it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset + (uint64_t) e * bb;
+            it.bytes = (uint64_t) (e1 - e) * bb;
+            it.host = p.ram[(size_t) l].data() + (uint64_t) rs * bb;
+            reads.add(it);
+            e = e1;
+        }
     }
     reads.planned_ram_bytes += p.ram_total;
-    return p.size_caches(worker, err);
+    return true;
 }
 
 bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
@@ -273,21 +330,13 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     p.acts = (uint8_t*) platform::alloc_aligned(p.act_stride * (size_t) p.rows_cap, 64);
     if (!p.acts) return refuse(err, "cannot allocate the CPU activations");
     if (!p.alloc_tables(worker, err)) return false;
-    std::vector<int32_t> filled[2];
-    for (int l = 0; l < p.NL; ++l) {
-        size_t used[2] = {0, 0};
-        for (int rr = 0; rr < p.NE; ++rr)
-            for (const int r : {snake(rr), 1 - snake(rr)}) {
-                const std::vector<int32_t>& ls = p.lslots[r][(size_t) l];
-                if (used[r] >= ls.size()) continue;
-                p.assign(l, p.ranked(l, rr), r, ls[used[r]]); filled[r].push_back(ls[used[r]++]); break;
-            }
-    }
     std::vector<uint64_t> bbs((size_t) p.NL);
     for (int l = 0; l < p.NL; ++l) bbs[(size_t) l] = p.blob_bytes(l);
     p.sparse_down_on = tp_ex_sparse::enable_sparse_down((int) p.ram.size(), p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
                                                         p.down_off, p.down_bytes);
-    if (!p.fill(worker, filled, err)) return false;
+    if (!p.fill(worker, p.init_vram_slots, err)) return false;
+    p.init_vram_slots[0].clear();
+    p.init_vram_slots[1].clear();
     const uint64_t all = p.all_layers_mask();
     p.place(worker, all);
     if (!p.upload(nullptr, nullptr, worker, err, all)) return false;
@@ -312,7 +361,7 @@ const uint8_t* TpExpertStore::resident_dev(int rank, int l, int e) const {
     return rank >= 0 && rank <= 1 && p.owner[idx] == rank ? p.slot_ptr(rank, p.slot[idx]) : nullptr;
 }
 const uint8_t* TpExpertStore::host_blob(int l, int e) const { return impl_->host_blob(l, e); }
-bool TpExpertStore::host_pinned(int l, int) const { return (size_t) l < impl_->pinned.size() && impl_->pinned[(size_t) l]; }
+bool TpExpertStore::host_pinned(int l, int e) const { return impl_->is_host_pinned(l, e); }
 bool TpExpertStore::has_peers() const { return !impl_->peers.empty(); }
 int TpExpertStore::peer_count() const { return (int) impl_->peers.size(); }
 int TpExpertStore::peer_device(int card) const {
@@ -428,17 +477,18 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
         }
     }
     std::vector<std::pair<int32_t, int32_t>> moves[2];
+    std::vector<std::tuple<int32_t, uint8_t*, uint64_t>> spills[2];
     for (int r = 0; r < 2; ++r) {
         if (keep_main[r] >= 0 || keep_mtp[r] >= 0) {
             const int64_t km = keep_main[r] >= 0 ? p.cache[r].slots_after_shrink(keep_main[r]) : -1;
             const int64_t kt = keep_mtp[r] >= 0 ? p.mtp_cache[r].slots_after_shrink(keep_mtp[r]) : -1;
-            p.plan_compact(r, km, kt, moves[r]);
+            p.plan_compact(r, km, kt, moves[r], spills[r]);
         }
     }
     bool ok0 = true, ok1 = true;
     worker.run_pair(
-        [&] { const core::OnDevice on(p.dev[0]); if (keep_main[0] >= 0 || keep_mtp[0] >= 0) ok0 = p.exec_compact_shrink(0, keep_main[0], keep_mtp[0], moves[0]); },
-        [&] { if (keep_main[1] >= 0 || keep_mtp[1] >= 0) ok1 = p.exec_compact_shrink(1, keep_main[1], keep_mtp[1], moves[1]); });
+        [&] { const core::OnDevice on(p.dev[0]); if (keep_main[0] >= 0 || keep_mtp[0] >= 0) ok0 = p.exec_compact_shrink(0, keep_main[0], keep_mtp[0], moves[0], spills[0]); },
+        [&] { if (keep_main[1] >= 0 || keep_mtp[1] >= 0) ok1 = p.exec_compact_shrink(1, keep_main[1], keep_mtp[1], moves[1], spills[1]); });
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
     return ok0 && ok1;

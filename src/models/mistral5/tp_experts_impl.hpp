@@ -30,6 +30,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -44,7 +45,7 @@ constexpr uint8_t kCpu = 2;
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 
-struct Copy { int32_t slot; int layer; const uint8_t* blob; uint64_t bytes; };   // a promotion's H2D copy
+struct Copy { int32_t slot; int layer; const uint8_t* blob; uint64_t bytes; int swap_e = -1; int swap_victim = -1; int32_t swap_rs = -1; };   // a promotion's H2D copy (optional 2-way swap)
 
 inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -75,10 +76,27 @@ struct TpExpertStore::Impl {
     int dev[2] = {0, 1};
     std::vector<int32_t> rank;          // [l * NE + r] -> the expert of hotness rank r (empty: natural order)
     std::vector<cpu::NativeFmt> fmt;    // [l]
-    // the RAM tier: every expert, one span a layer
+    // the RAM tier: cold (non-VRAM-home) experts only, packed per layer
     std::vector<core::RamAllocation> ram;
     std::vector<core::RamPin> pins;
     std::vector<uint8_t> pinned;        // [l] the span is page-locked (async copies from it)
+    std::vector<int32_t> ram_slot;      // [NL * NE] -> index inside ram[l], or -1 for VRAM-only experts
+    struct SpillChunk {
+        core::RamAllocation mem;
+        core::RamPin pin;
+        bool is_pinned = false;
+        size_t live = 0;
+    };
+    struct SpillEntry {
+        uint8_t* ptr = nullptr;
+        size_t chunk_id = 0;
+        bool is_pinned = false;
+    };
+    std::vector<std::unique_ptr<SpillChunk>> spill_chunks;
+    std::unordered_map<size_t, SpillEntry> spill;            // transient pinned D2H backing during lend(), freed on reclaim()
+    std::vector<int32_t> init_vram_slots[2];                 // VRAM slots assigned in open(), filled from file in attach()
+    uint8_t* swap_buf[2] = {nullptr, nullptr};               // pinned staging for 2-way VRAM<->RAM promote swaps
+    size_t swap_buf_cap[2] = {0, 0};
     uint64_t ram_total = 0;
     // the cards' caches: main MoE layers in cache[r] (0..main_slots-1) and MTP layer in mtp_cache[r] (main_slots..total-1)
     core::ExpertCache cache[2], mtp_cache[2];
@@ -186,18 +204,40 @@ struct TpExpertStore::Impl {
         }
         for (void* h : {(void*) h_tab[0], (void*) h_tab[1], (void*) h_ring, (void*) h_mask[0], (void*) h_mask[1],
                         (void*) h_log[0], (void*) h_log[1], (void*) bell, (void*) x_m, (void*) ids_m, (void*) out_m,
-                        (void*) refill_bounce})
+                        (void*) refill_bounce, (void*) swap_buf[0], (void*) swap_buf[1]})
             if (h) cudaFreeHost(h);
         if (acts) platform::free_aligned(acts);
         if (pins.size() == ram.size())
             for (size_t l = 0; l < ram.size(); ++l) core::unpin_ram(ram[l].data(), pins[l]);
+        for (auto& sc : spill_chunks)
+            if (sc) core::unpin_ram(sc->mem.data(), sc->pin);
+        spill_chunks.clear();
+        spill.clear();
     }
 
     size_t tab_n() const { return (size_t) NL * NE; }
     int ranked(int l, int r) const { return rank.empty() ? r : rank[(size_t) l * NE + r]; }
     uint64_t blob_bytes(int l) const { return cfg.layers[(size_t) l].blob_bytes; }
     const uint8_t* host_blob(int l, int e) const {
-        return (size_t) l < ram.size() ? ram[(size_t) l].data() + (size_t) e * blob_bytes(l) : nullptr;
+        const size_t idx = (size_t) l * NE + e;
+        if (idx < ram_slot.size()) {
+            const int32_t rs = ram_slot[idx];
+            if (rs >= 0 && (size_t) l < ram.size())
+                return ram[(size_t) l].data() + (size_t) rs * blob_bytes(l);
+        }
+        if (!spill.empty()) {
+            if (auto it = spill.find(idx); it != spill.end()) return it->second.ptr;
+        }
+        return nullptr;
+    }
+    bool is_host_pinned(int l, int e) const {
+        const size_t idx = (size_t) l * NE + e;
+        if (idx < ram_slot.size() && ram_slot[idx] >= 0)
+            return (size_t) l < pinned.size() && pinned[(size_t) l];
+        if (!spill.empty()) {
+            if (auto it = spill.find(idx); it != spill.end()) return it->second.is_pinned;
+        }
+        return false;
     }
     bool is_mtp_slot(int r, int32_t s) const { return mtp && s >= main_slots[r]; }
     bool live(int r, int32_t s) const {
@@ -330,14 +370,44 @@ struct TpExpertStore::Impl {
         if (pending[0].empty() && pending[1].empty()) return;
         auto issue_r = [&](int r) {
             if (pending[r].empty()) return;
+            size_t n_swaps = 0;
+            for (const Copy& c : pending[r]) if (c.swap_victim >= 0) ++n_swaps;
+            if (n_swaps > swap_buf_cap[r]) {
+                if (swap_buf[r]) { cudaFreeHost(swap_buf[r]); swap_buf[r] = nullptr; swap_buf_cap[r] = 0; }
+                const size_t cap = std::max<size_t>(n_swaps, 32);
+                if (cudaHostAlloc((void**) &swap_buf[r], cap * (size_t) cfg.slot_bytes, cudaHostAllocPortable) != cudaSuccess)
+                    return fail("swap staging alloc failed");
+                swap_buf_cap[r] = cap;
+            }
             int last = -1;
+            size_t si = 0;
+            struct SwapDone { int layer; int new_e; int victim; int32_t rs; uint8_t* buf; uint64_t bytes; };
+            std::vector<SwapDone> swaps;
+            swaps.reserve(n_swaps);
             for (const Copy& c : pending[r]) {
                 const int grp = c.layer / 4;
                 cudaError_t ce = grp != last ? cudaStreamWaitEvent(copy_st[r], done_ev[r][(size_t) grp], 0) : cudaSuccess;
                 last = grp;
-                if (ce == cudaSuccess)
-                    ce = cudaMemcpyAsync(slot_ptr(r, c.slot), c.blob, c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
+                if (ce == cudaSuccess && c.swap_victim >= 0) {
+                    uint8_t* sb = swap_buf[r] + (si++) * (size_t) cfg.slot_bytes;
+                    ce = cudaMemcpyAsync(sb, slot_ptr(r, c.slot), (size_t) c.bytes, cudaMemcpyDeviceToHost, copy_st[r]);
+                    if (ce == cudaSuccess)
+                        ce = cudaMemcpyAsync(slot_ptr(r, c.slot), c.blob, (size_t) c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
+                    swaps.push_back({c.layer, c.swap_e, c.swap_victim, c.swap_rs, sb, c.bytes});
+                } else if (ce == cudaSuccess) {
+                    ce = cudaMemcpyAsync(slot_ptr(r, c.slot), c.blob, (size_t) c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
+                }
                 if (ce != cudaSuccess) return fail(std::string("promotion copy: ") + cudaGetErrorString(ce));
+            }
+            if (!swaps.empty()) {
+                if (const cudaError_t ce = cudaStreamSynchronize(copy_st[r]); ce != cudaSuccess)
+                    return fail(std::string("swap sync: ") + cudaGetErrorString(ce));
+                for (const SwapDone& sw : swaps) {
+                    uint8_t* dst = ram[(size_t) sw.layer].data() + (size_t) sw.rs * sw.bytes;
+                    std::memcpy(dst, sw.buf, (size_t) sw.bytes);
+                    ram_slot[(size_t) sw.layer * NE + sw.victim] = sw.rs;
+                    ram_slot[(size_t) sw.layer * NE + sw.new_e] = -1;
+                }
             }
             if (const cudaError_t ce = cudaEventRecord(copy_done_ev[r], copy_st[r]); ce != cudaSuccess)
                 return fail(std::string("copy done event: ") + cudaGetErrorString(ce));
@@ -383,9 +453,23 @@ struct TpExpertStore::Impl {
         int r = has[0] ? 0 : 1;
         if (has[0] && has[1]) r = em[0] != em[1] ? (em[0] ? 0 : 1) : (core::policy::yields_before(vl[0], vt[0], vl[1], vt[1]) ? 0 : 1);
         if (!em[r] && (int) looks[(size_t) l * NE + e] < (int) vl[r] + kAdmitMargin) return false;
-        if (!em[r]) evict(l, slot_exp[r][(size_t) vs[r]]);
+        const size_t e_idx = (size_t) l * NE + e;
+        const uint8_t* hb = host_blob(l, e);
+        if (!hb) return false;
+        const int32_t e_rs = e_idx < ram_slot.size() ? ram_slot[e_idx] : -1;
+        int swap_v = -1;
+        if (!em[r]) {
+            const int v = slot_exp[r][(size_t) vs[r]];
+            const size_t v_idx = (size_t) l * NE + v;
+            const bool v_in_ram = v_idx < ram_slot.size() && ram_slot[v_idx] >= 0;
+            if (!v_in_ram) {
+                if (e_rs < 0) return false;   // cannot 2-way swap without a pinned RAM slot from e
+                swap_v = v;
+            }
+            evict(l, v);
+        }
         assign(l, e, r, vs[r]);
-        pending[r].push_back(Copy{vs[r], l, host_blob(l, e), blob_bytes(l)});
+        pending[r].push_back(Copy{vs[r], l, hb, blob_bytes(l), e, swap_v, swap_v >= 0 ? e_rs : -1});
         return true;
     }
 
@@ -698,9 +782,14 @@ struct TpExpertStore::Impl {
 
     // ---- lend / reclaim -----------------------------------------------------------------------------------------------
 
-    // Plan host-side compaction moves for card r so both GPUs can execute D2D copies + shrink in parallel.
-    void plan_compact(int r, int64_t keep_main, int64_t keep_mtp, std::vector<std::pair<int32_t, int32_t>>& moves) {
+    // Plan host-side compaction moves (and transient pinned D2H spills for VRAM-only experts) for card r.
+    void plan_compact(int r, int64_t keep_main, int64_t keep_mtp,
+                      std::vector<std::pair<int32_t, int32_t>>& moves,
+                      std::vector<std::tuple<int32_t, uint8_t*, uint64_t>>& spills) {
         moves.clear();
+        spills.clear();
+        struct PendingSpill { int32_t old_s; size_t idx; uint64_t bb; };
+        std::vector<PendingSpill> need;
         for (int l = 0; l < NL; ++l) {
             const bool is_m = mtp && l == NM;
             const int64_t keep_lim = is_m ? (keep_mtp >= 0 ? main_slots[r] + keep_mtp : -1) : keep_main;
@@ -713,10 +802,24 @@ struct TpExpertStore::Impl {
             }
             std::stable_sort(res.begin(), res.end(), [&](int a, int b) {
                 const size_t ia = (size_t) l * NE + a, ib = (size_t) l * NE + b;
+                // Keep VRAM-only experts (no RAM copy) in VRAM during lend() so 100K prefill does 0 D2H spills.
+                const bool a_vram_only = ia < ram_slot.size() && ram_slot[ia] < 0;
+                const bool b_vram_only = ib < ram_slot.size() && ram_slot[ib] < 0;
+                if (a_vram_only != b_vram_only) return a_vram_only;
                 return looks[ia] != looks[ib] ? looks[ia] > looks[ib] : stamp[ia] > stamp[ib];
             });
             const size_t n_keep = std::min(res.size(), keep_s.size());
-            for (size_t i = n_keep; i < res.size(); ++i) evicted[r].emplace_back(l, res[i]), evict(l, res[i]);
+            const uint64_t bb = blob_bytes(l);
+            for (size_t i = n_keep; i < res.size(); ++i) {
+                const int e = res[i];
+                const size_t idx = (size_t) l * NE + e;
+                if (!is_m && peers.empty() && idx < ram_slot.size() && ram_slot[idx] < 0 && spill.find(idx) == spill.end()) {
+                    const int32_t old_s = slot[idx];
+                    if (live(r, old_s)) need.push_back({old_s, idx, bb});
+                }
+                evicted[r].emplace_back(l, e);
+                evict(l, e);
+            }
             for (const int32_t s : keep_s)
                 if (slot_exp[r][(size_t) s] < 0) free_s.push_back(s);
             size_t fi = 0;
@@ -728,10 +831,49 @@ struct TpExpertStore::Impl {
                 assign(l, res[i], r, free_s[fi++]);
             }
         }
+        if (!need.empty()) {
+            uint64_t total_b = 0;
+            for (const auto& ps : need) total_b += ps.bb;
+            auto sc = std::make_unique<SpillChunk>();
+            const bool huge = !core::pin_reaches_cma(total_b);
+            if (sc->mem.allocate(total_b, /*pinned=*/true, huge, /*all_devices=*/true)) {
+                if (sc->mem.allocation_pinned()) {
+                    sc->is_pinned = true;
+                } else {
+                    std::vector<core::RamAllocation> one;
+                    // Register for fast async DMA if not already allocation-pinned
+                    const cudaError_t re = cudaHostRegister(sc->mem.data(), sc->mem.bytes(), cudaHostRegisterPortable);
+                    if (re == cudaSuccess) {
+                        sc->pin.registered_bytes = sc->mem.bytes();
+                        sc->is_pinned = true;
+                    } else {
+                        cudaGetLastError();
+                    }
+                }
+                const size_t cid = spill_chunks.size();
+                uint8_t* base = sc->mem.data();
+                uint64_t off = 0;
+                for (const auto& ps : need) {
+                    spill[ps.idx] = SpillEntry{base + off, cid, sc->is_pinned};
+                    spills.emplace_back(ps.old_s, base + off, ps.bb);
+                    off += ps.bb;
+                }
+                sc->live = need.size();
+                spill_chunks.push_back(std::move(sc));
+            } else {
+                fail("cannot allocate transient spill buffer (" + std::to_string(total_b >> 20) + " MiB)");
+            }
+        }
     }
 
-    bool exec_compact_shrink(int r, int64_t keep_main_b, int64_t keep_mtp_b, const std::vector<std::pair<int32_t, int32_t>>& moves) {
+    bool exec_compact_shrink(int r, int64_t keep_main_b, int64_t keep_mtp_b,
+                             const std::vector<std::pair<int32_t, int32_t>>& moves,
+                             const std::vector<std::tuple<int32_t, uint8_t*, uint64_t>>& spills) {
         bool ok = true;
+        for (const auto& [from, dst_h, len] : spills) {
+            if (cudaMemcpyAsync(dst_h, slot_ptr(r, from), (size_t) len, cudaMemcpyDeviceToHost, copy_st[r]) != cudaSuccess)
+                ok = false;
+        }
         if (!moves.empty()) {
             std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;
             dsts.reserve(moves.size()); srcs.reserve(moves.size()); lens.reserve(moves.size());
@@ -740,8 +882,10 @@ struct TpExpertStore::Impl {
             if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                 for (size_t i = 0; i < dsts.size(); ++i)
                     ok = ok && cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyDeviceToDevice, copy_st[r]) == cudaSuccess;
+        }
+        if (!spills.empty() || !moves.empty()) {
             ok = cudaStreamSynchronize(copy_st[r]) == cudaSuccess && ok;
-            if (!ok) fail("moving experts on GPU " + std::to_string(dev[r]) + " before a lend");
+            if (!ok) fail("moving/spilling experts on GPU " + std::to_string(dev[r]) + " before a lend");
         }
         if (std::string e; ok && keep_mtp_b >= 0 && !mtp_cache[r].shrink(keep_mtp_b, e)) {
             basalt::log::warn("basalt mistral5", "tensor-mode experts: GPU %d mtp lend: %s", dev[r], e.c_str()); ok = false;
@@ -785,7 +929,26 @@ struct TpExpertStore::Impl {
         for (int l = 0; l < NL; ++l)
             for (int rr = 0; rr < NE; ++rr)
                 if (const int e = ranked(l, rr); owner[(size_t) l * NE + e] == kCpu && !put(snake(rr), l, e)) put(1 - snake(rr), l, e);
-        return fill(worker, filled, err);
+        if (!fill(worker, filled, err)) return false;
+        if (!spill.empty()) {
+            for (int r = 0; r < 2; ++r)
+                for (const int32_t s : filled[r]) {
+                    const int l = slot_layer[r][(size_t) s], x = slot_exp[r][(size_t) s];
+                    if (x < 0) continue;
+                    if (auto it = spill.find((size_t) l * NE + x); it != spill.end()) {
+                        const size_t cid = it->second.chunk_id;
+                        spill.erase(it);
+                        if (cid < spill_chunks.size() && spill_chunks[cid] && spill_chunks[cid]->live > 0) {
+                            if (--spill_chunks[cid]->live == 0) {
+                                core::unpin_ram(spill_chunks[cid]->mem.data(), spill_chunks[cid]->pin);
+                                spill_chunks[cid].reset();
+                            }
+                        }
+                    }
+                }
+            if (spill.empty()) spill_chunks.clear();
+        }
+        return true;
     }
 
     bool fill(TpWorker& worker, const std::vector<int32_t> slots[2], std::string& err) {
@@ -873,7 +1036,7 @@ struct TpExpertStore::Impl {
                     continue;
                 }
                 const bool is_m = is_mtp_slot(r, s);
-                if (pinned[(size_t) l]) {
+                if (is_host_pinned(l, x)) {
                     dsts.push_back(slot_ptr(r, s)), srcs.push_back(hb), lens.push_back((size_t) blob_bytes(l));
                     ++(is_m ? batched_mtp : batched_main);
                 } else {

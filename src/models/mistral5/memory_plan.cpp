@@ -263,8 +263,6 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const bool store_mtp = layers == g.n_moe + 1;
     TpSlotSplit sp, sp_full;
     std::string reason;
-    if (p.why.empty() && !tp_ram_fits(ram_total, req.resident_budget, pin, p.host.pinned, platform::ram_reserve(), reason))
-        p.why = "mistral5: " + reason;
     if (p.why.empty() && req.expert_cache > 0) {
         const uint64_t free = p.cards[0].free + p.cards[1].free;
         if (!tp_exact_slots(sp, avail, g.n_moe, g.n_expert, store_mtp, req.expert_cache, req.diag_tier_vram,
@@ -275,6 +273,19 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         const auto w = tp_layer_slot_weights(layers);
         sp = tp_split_slots(avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
         sp_full = tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+    }
+    // RAM tier omits the top 50% hottest VRAM slots per layer (VRAM-only); cold experts + lendable half stay in RAM.
+    uint64_t cold_ram_total = 0;
+    if (p.why.empty()) {
+        for (int li = 0; li < ram_layers; ++li) {
+            const int64_t vram_only = (li < (int) sp.counts[0].size() ? sp.counts[0][(size_t) li] / 2 : 0) +
+                                      (li < (int) sp.counts[1].size() ? sp.counts[1][(size_t) li] / 2 : 0);
+            const int64_t ram_n = std::max<int64_t>(0, (int64_t) g.n_expert - vram_only);
+            if (ram_n > 0) cold_ram_total += core::ram_padded(experts[(size_t) li].blob_bytes * (uint64_t) ram_n);
+        }
+        ram_total = cold_ram_total;
+        if (!tp_ram_fits(ram_total, req.resident_budget, pin, p.host.pinned, platform::ram_reserve(), reason))
+            p.why = "mistral5: " + reason;
     }
     int64_t held = 0;
     for (int r = 0; r < 2 && p.why.empty(); ++r) {
