@@ -612,11 +612,12 @@ __global__ void bf16_to_f32_bulk_kernel(const uint16_t* x, float* y, int64_t n) 
         y[i] = __uint_as_float((uint32_t) x[i] << 16);
 }
 
-// RMSNorm over [lo | hi] BF16 halves (width cols total) writing ONLY rank's half [width/2] directly as BF16.
+// RMSNorm over [lo | hi] BF16 halves (width cols total) writing ONLY rank's half [width/2] directly as BF16 or FP16.
+template <bool OutF16>
 __global__ void __launch_bounds__(kRowThreads)
 rms_norm_bf16_halves_kshard_kernel(const uint16_t* __restrict__ lo, const uint16_t* __restrict__ hi,
                                    const float* __restrict__ norm, int width, int rank, float eps,
-                                   uint16_t* __restrict__ out_bf16) {
+                                   uint16_t* __restrict__ out) {
     bk::pdl_wait();
     const int tid = threadIdx.x;
     const int64_t r = blockIdx.x;
@@ -624,17 +625,25 @@ rms_norm_bf16_halves_kshard_kernel(const uint16_t* __restrict__ lo, const uint16
     const uint2* lo2 = reinterpret_cast<const uint2*>(lo + (size_t) r * half);
     const uint2* hi2 = reinterpret_cast<const uint2*>(hi + (size_t) r * half);
     const float4* nm4 = reinterpret_cast<const float4*>(norm);
-    uint2* dst2 = reinterpret_cast<uint2*>(out_bf16 + (size_t) r * half);
+    uint2* dst2 = reinterpret_cast<uint2*>(out + (size_t) r * half);
     auto unpack = [](uint2 p) -> float4 {
         return make_float4(__uint_as_float((p.x & 0xffffu) << 16), __uint_as_float(p.x & 0xffff0000u),
                            __uint_as_float((p.y & 0xffffu) << 16), __uint_as_float(p.y & 0xffff0000u));
     };
     auto pack = [](float4 v) -> uint2 {
-        const uint32_t a = __bfloat16_as_ushort(__float2bfloat16_rn(v.x));
-        const uint32_t b = __bfloat16_as_ushort(__float2bfloat16_rn(v.y));
-        const uint32_t c = __bfloat16_as_ushort(__float2bfloat16_rn(v.z));
-        const uint32_t d = __bfloat16_as_ushort(__float2bfloat16_rn(v.w));
-        return make_uint2(a | (b << 16), c | (d << 16));
+        if constexpr (OutF16) {
+            const uint32_t a = __half_as_ushort(__float2half_rn(v.x));
+            const uint32_t b = __half_as_ushort(__float2half_rn(v.y));
+            const uint32_t c = __half_as_ushort(__float2half_rn(v.z));
+            const uint32_t d = __half_as_ushort(__float2half_rn(v.w));
+            return make_uint2(a | (b << 16), c | (d << 16));
+        } else {
+            const uint32_t a = __bfloat16_as_ushort(__float2bfloat16_rn(v.x));
+            const uint32_t b = __bfloat16_as_ushort(__float2bfloat16_rn(v.y));
+            const uint32_t c = __bfloat16_as_ushort(__float2bfloat16_rn(v.z));
+            const uint32_t d = __bfloat16_as_ushort(__float2bfloat16_rn(v.w));
+            return make_uint2(a | (b << 16), c | (d << 16));
+        }
     };
     float ss = 0.f;
     float4 saved = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -965,9 +974,19 @@ void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const f
     if (rows <= 0 || width <= 0) return;
     if ((width & 7) != 0 || !aligned16(norm))
         throw std::runtime_error("mistral5 rms_norm_bf16_halves_kshard: width % 8 and 16-byte norm required");
-    bk::launch_pdl(rms_norm_bf16_halves_kshard_kernel, dim3(rows), dim3(kRowThreads), 0, (cudaStream_t) stream, lo, hi,
+    bk::launch_pdl(rms_norm_bf16_halves_kshard_kernel<false>, dim3(rows), dim3(kRowThreads), 0, (cudaStream_t) stream, lo, hi,
                    norm, width, rank, eps, out_bf16);
     check("rms_norm_bf16_halves_kshard");
+}
+
+void rms_norm_bf16_halves_kshard_f16(const uint16_t* lo, const uint16_t* hi, const float* norm, int rows, int width,
+                                     int rank, float eps, uint16_t* out_f16, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    if ((width & 7) != 0 || !aligned16(norm))
+        throw std::runtime_error("mistral5 rms_norm_bf16_halves_kshard_f16: width % 8 and 16-byte norm required");
+    bk::launch_pdl(rms_norm_bf16_halves_kshard_kernel<true>, dim3(rows), dim3(kRowThreads), 0, (cudaStream_t) stream, lo, hi,
+                   norm, width, rank, eps, out_f16);
+    check("rms_norm_bf16_halves_kshard_f16");
 }
 
 void add(const float* a, const float* b, float* y, int64_t n, void* stream) {

@@ -175,6 +175,21 @@ __global__ void gather_kernel(const uint8_t* __restrict__ from, const int32_t* _
     for (int k = tid * 32; k < K; k += n * 32) dst[scale_at(K, j, k)] = src[scale_at(K, i, k)];
 }
 
+__global__ void gather_tp2_kernel(const uint8_t* __restrict__ h0, const uint8_t* __restrict__ h1, int64_t r0, bool striped,
+                                  const int32_t* __restrict__ ids, uint8_t* __restrict__ to, int64_t at, int K) {
+    const int32_t id = ids[blockIdx.x];
+    if (id < 0) return;
+    const bool hi = striped ? ((id >> 7) & 1) != 0 : id >= r0;
+    const int64_t a = striped ? (int64_t) (((id >> 8) << 7) | (id & 127)) : hi ? (int64_t) id - r0 : (int64_t) id;
+    const int64_t b = at + blockIdx.x;
+    const uint8_t* const src = (hi ? h1 : h0) + (size_t) (a / kRows) * (size_t) group_bytes(K);
+    uint8_t* const dst = to + (size_t) (b / kRows) * (size_t) group_bytes(K);
+    const int i = (int) (a % kRows), j = (int) (b % kRows), tid = (int) threadIdx.x, n = (int) blockDim.x;
+    for (int k = tid * 16; k < K; k += n * 16)
+        *reinterpret_cast<uint4*>(dst + codes_at(j, k)) = *reinterpret_cast<const uint4*>(src + codes_at(i, k));
+    for (int k = tid * 32; k < K; k += n * 32) dst[scale_at(K, j, k)] = src[scale_at(K, i, k)];
+}
+
 // A block: one group of 8 rows from ggml's blocks (`src`) to the products' order (`dst`), at the same bytes of each.  `top`: raised to the largest
 // of their scales' bytes.
 __global__ void arrange_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int K, unsigned* __restrict__ bad, unsigned* __restrict__ top) {

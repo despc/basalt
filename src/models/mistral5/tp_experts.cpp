@@ -31,6 +31,24 @@ TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int 
         m[1] = std::min(avail[1], all - m[0]);
         m[0] = std::min(avail[0], all - m[1]);
     }
+    // When both cards together fit 100% of all main layers, fill every layer to NE evenly without
+    // letting layer_slots() weight-skew clip upper layers and underfill lower layers.
+    const int64_t room0 = std::max<int64_t>(0, avail[0] - sp.mtp_n[0]);
+    const int64_t room1 = std::max<int64_t>(0, avail[1] - sp.mtp_n[1]);
+    if (fixed < 0 && room0 + room1 >= (int64_t) n_moe * NE) {
+        int64_t rem0 = room0, rem1 = room1;
+        sp.counts[0].assign((size_t) n_moe, 0);
+        sp.counts[1].assign((size_t) n_moe, 0);
+        for (int l = 0; l < n_moe; ++l) {
+            const int64_t c0 = std::min(rem0, std::max<int64_t>(NE - rem1, NE / 2));
+            const int64_t c1 = NE - c0;
+            sp.counts[0][(size_t) l] = c0;
+            sp.counts[1][(size_t) l] = c1;
+            rem0 -= c0;
+            rem1 -= c1;
+        }
+        return sp;
+    }
     // the main layers: each card's room spread by the layer weights (a fixed count a layer split 50/50 when asked)
     std::vector<float> wts;
     if ((int) weights.size() >= n_moe) wts.assign(weights.begin(), weights.begin() + n_moe);
@@ -81,6 +99,52 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
             !core::build_expert_rank(ranked, total, cfg.profile_layers > 0 ? cfg.profile_layer_lo : 0, p.NL, p.NE, p.rank, err))
             return false;
     }
+    const size_t tn = p.tab_n();
+    p.owner.assign(tn, kCpu), p.on_gpu.assign(tn, 0), p.slot.assign(tn, -1);
+    p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0);
+    for (int b = 0; b < 2; ++b) p.kept[b].assign((size_t) p.rows_cap, 0);
+    p.quant.assign((size_t) p.rows_cap, 0);
+    p.ids_snap.assign((size_t) p.pairs, -1);
+    p.jobs.resize((size_t) p.pairs);
+    p.job_of.assign((size_t) p.NE, -1);
+
+    // Try sizing VRAM caches first with ram_total = 0: when both cards together hold 100% of all experts
+    // (e.g. 2x 32 GiB V100s), skip the 46 GiB RAM tier and CPU pool completely and stream straight from the pack.
+    p.ram_total = 0;
+    if (!p.size_caches(worker, err)) return false;
+    if (p.total_slots[0] + p.total_slots[1] >= (int64_t) tn) {
+        p.pinned.assign((size_t) p.NL, 0);
+        const int file = reads.file_fd(cfg.fd);
+        int64_t main_n[2] = {0, 0}, mtp_n[2] = {0, 0};
+        for (int l = 0; l < p.NL; ++l) {
+            const uint64_t bb = p.blob_bytes(l);
+            size_t used[2] = {0, 0};
+            for (int rr = 0; rr < p.NE; ++rr)
+                for (const int r : {snake(rr), 1 - snake(rr)}) {
+                    const std::vector<int32_t>& ls = p.lslots[r][(size_t) l];
+                    if (used[r] >= ls.size()) continue;
+                    const int e = p.ranked(l, rr);
+                    const int32_t s = ls[used[r]++];
+                    p.assign(l, e, r, s);
+                    ++(p.is_mtp_slot(r, s) ? mtp_n[r] : main_n[r]);
+                    core::LoadItem it;
+                    it.file = file;
+                    it.off = cfg.experts_range.offset + cfg.layers[(size_t) l].offset + (uint64_t) e * bb;
+                    it.bytes = bb;
+                    it.dev = p.slot_ptr(r, s);
+                    it.device = p.dev[r];
+                    reads.add(it);
+                    break;
+                }
+        }
+        for (int r = 0; r < 2; ++r) {
+            if (main_n[r] > 0) p.cache[r].note_filled(main_n[r]);
+            if (mtp_n[r] > 0) p.mtp_cache[r].note_filled(mtp_n[r]);
+        }
+        return true;
+    }
+    for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { p.cache[r].close(); p.mtp_cache[r].close(); });
+
     // the CPU pool and its formats
     p.act_stride = cpu::native_act_stride();
     for (const ExpertLayer& el : cfg.layers) {
@@ -112,19 +176,26 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
         reads.add(it);
     }
     reads.planned_ram_bytes += p.ram_total;
-    const size_t tn = p.tab_n();
-    p.owner.assign(tn, kCpu), p.on_gpu.assign(tn, 0), p.slot.assign(tn, -1);
-    p.looks.assign(tn, 0), p.uses.assign(tn, 0), p.stamp.assign(tn, 0);
-    for (int b = 0; b < 2; ++b) p.kept[b].assign((size_t) p.rows_cap, 0);
-    p.quant.assign((size_t) p.rows_cap, 0);
-    p.ids_snap.assign((size_t) p.pairs, -1);
-    p.jobs.resize((size_t) p.pairs);
-    p.job_of.assign((size_t) p.NE, -1);
     return p.size_caches(worker, err);
 }
 
 bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
+    if (p.ram.empty()) {
+        if (!p.alloc_tables(worker, err)) return false;
+        const uint64_t all = p.all_layers_mask();
+        p.place(worker, all);
+        if (!p.upload(nullptr, nullptr, worker, err, all)) return false;
+        bool synced[2] = {true, true};
+        for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
+        if (!synced[0] || !synced[1]) return refuse(err, "the tables did not upload");
+        int64_t n[3] = {0, 0, 0};
+        for (const uint8_t o : p.owner) ++n[o];
+        basalt::log::info("basalt mistral5",
+                          "tensor-mode experts: %lld on GPU %d, %lld on GPU %d, 0 off-card (all-VRAM, 0.0 GiB RAM tier)",
+                          (long long) n[0], p.dev[0], (long long) n[1], p.dev[1]);
+        return true;
+    }
     p.pins = core::pin_ram_spans(p.ram, /*mapped=*/false);
     p.pinned.assign((size_t) p.NL, 0);
     int unpinned = 0;
@@ -251,6 +322,7 @@ bool TpExpertStore::prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& w
 
 bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, bool allow_mtp) {
     Impl& p = *impl_;
+    if (p.ram.empty()) return false;
     p.settle(worker);
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return false;
@@ -296,6 +368,7 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
 
 void TpExpertStore::lend_all(TpWorker& worker) {
     Impl& p = *impl_;
+    if (p.ram.empty()) return;
     p.settle(worker);
     for (size_t idx = 0; idx < p.tab_n(); ++idx) {
         if (const uint8_t o = p.owner[idx]; o != kCpu) {
@@ -313,6 +386,7 @@ void TpExpertStore::lend_all(TpWorker& worker) {
 
 bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
     Impl& p = *impl_;
+    if (p.ram.empty()) return true;
     p.settle(worker);
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");

@@ -410,10 +410,9 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
 std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const GpuModes& m, const std::vector<GpuCard>& visible) {
     if (c.mode == GpuMode::One) return {};
     const char* name = gpu_mode_name(c.mode);
-    // (Lapilli) tensor mode stays refused on a V100, as in v0.17: Basalt runs it on two sm_120 cards
-    // (docs/configuration/gpus.md, "Tensor mode"), and it was never measured on our cards
+    // (Lapilli) tensor mode is ported to V100 for Mistral-5-Nano; other models stay peer-only on Volta
     const bool volta = core::kCudaCC == 70;
-    const int tensor = volta ? 0 : m.tensor;
+    const int tensor = (volta && model != "Mistral-5-Nano") ? 0 : m.tensor;
     const int most = c.mode == GpuMode::Peer ? m.peer : c.mode == GpuMode::Split ? m.split : tensor;
     const std::string head = std::string("gpu-mode ") + name + ": " + model;
     if (most == 0) {

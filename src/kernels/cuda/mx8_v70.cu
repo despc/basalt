@@ -122,4 +122,12 @@ void gather_rows(const uint8_t* from, const int32_t* ids, int64_t n, uint8_t* to
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) refuse(cudaGetErrorString(e), n, K);
 }
 
+void gather_rows_tp2(const uint8_t* h0, const uint8_t* h1, int64_t r0, bool striped, const int32_t* ids, int64_t n,
+                     uint8_t* to, int64_t at, int64_t K, void* stream) {
+    if (n <= 0) return;
+    if (!fits(kRows, K) || at < 0) refuse("a TP=2 copy of rows", n, K);
+    gather_tp2_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>(h0, h1, r0, striped, ids, to, at, (int) K);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) refuse(cudaGetErrorString(e), n, K);
+}
+
 }  // namespace basalt::kernels::mx8_v70

@@ -8,8 +8,10 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/mx8_v70.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -84,6 +86,19 @@ uint64_t tp_fixed_bytes(const Geometry& g, bool mtp, int rows) {
 }
 
 void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st) {
+    if (basalt::volta::card()) {
+        if (!m.v70) throw std::runtime_error("mistral5 tp2: an MXFP8 matrix is not in a V100's order");
+        static const bool plan_init = [] {
+            if (const char* p = std::getenv("BASALT_MX8_V70_PLAN")) {
+                int w = 0, h = 0;
+                if (std::sscanf(p, "%d,%d", &w, &h) == 2) bk::mx8_v70::force_plan(w, h);
+            }
+            return true;
+        }();
+        (void) plan_init;
+        bk::mx8_v70::mmvq(m.w, xq, y, (int) m.K, (int) m.rows, m.rows, rows, st);
+        return;
+    }
     if (rows == 32 && bk::native_mxfp8_full32(m.w, xq, y, (int) m.K, (int) m.rows, m.paired, w.scores,
                                               (size_t) w.score_cap * sizeof(float), st))
         return;
@@ -95,7 +110,7 @@ void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cu
 // The up projection and its clamped ReLU^2 as q8_1 (the next product's input): one fused launch into w.ffh (up to 16
 // rows, whole q8_1 blocks), else mx8_tp2 into w.ffh and relu2_q8_1 into w.xq. Returns the codes.
 const void* up_relu2_q8(const Mx8& m, const Work& w, int rows, float cap, cudaStream_t st) {
-    if (rows >= 1 && rows <= bk::kMxEpiMaxCols && m.rows % 32 == 0 && m.K % 128 == 0) {
+    if (!basalt::volta::card() && rows >= 1 && rows <= bk::kMxEpiMaxCols && m.rows % 32 == 0 && m.K % 128 == 0) {
         bk::native_mxfp8_mmvq_relu2_q8_1(m.w, w.xq, w.ffh, (int) m.K, (int) m.rows, rows, cap, st);
         return w.ffh;
     }
@@ -649,15 +664,29 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         if (nr > 0) stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, rd, nr, eps, rows, E, st);
     }
 
+    static const bool prof_dec_env = std::getenv("BASALT_V70_PROF_DEC") && std::getenv("BASALT_V70_PROF_DEC")[0] == '1';
+    const bool prof_dec = rank == 0 && window && head > 0 && prof_dec_env;
+    struct DecEv { const char* tag; cudaEvent_t ev; };
+    std::vector<DecEv> devs;
+    auto dmark = [&](const char* tag) {
+        if (!prof_dec) return;
+        cudaEvent_t e = nullptr;
+        cudaEventCreate(&e);
+        cudaEventRecord(e, st);
+        devs.push_back({tag, e});
+    };
+    dmark("start");
     for (size_t bi = first; bi < end; ++bi) {
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             const void* hq = up_relu2_q8(b.up, w, rows, g_.clamp, st);
             mx8_tp2(b.down, w, hq, rows, w.upd, st);
+            dmark("mlp");
             StreamRead nrd[2];
             const int nn = block_reads(bi + 1, nrd);
             tp_ar_stream_step(w.streams, w.upd, nullptr, b.ffn.write, b.ffn.retain, g_.max_forget, nrd, nn, eps, rows,
                               E, sync, st);
+            dmark("ar_ffn");
             continue;
         }
         if (b.moe.layer >= 0) {
@@ -678,6 +707,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
                                              w.lat, LT, LT, E, rows, st);
                 bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
             }
+            dmark("route");
             cudaEventRecord(fork_ev, st);
             cudaStreamWaitEvent(side, fork_ev, 0);
             if (rank == 0 && tp_ex->off_card()) {
@@ -708,28 +738,33 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             cudaEventRecord(join_ev, side);
         }
 
-        if (b.b.kind == Kind::Gdp) gdp_tp2(rank, w, b, rows, window, true);
-        else sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true);
+        if (b.b.kind == Kind::Gdp) { gdp_tp2(rank, w, b, rows, window, true); dmark("gdp"); }
+        else { sdsa_tp2(rank, w, b.sdsa, caches[(size_t) b.state], w.xa, rows, pos, keys, w.upd, true); dmark("sdsa"); }
 
         if (b.moe.layer < 0) {
             StreamRead nrd[2];
             const int nn = block_reads(bi + 1, nrd);
             tp_ar_stream_step(w.streams, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, nrd, nn, eps, rows,
                               E, sync, st);
+            dmark("ar_attn");
             continue;
         }
         const StreamRead ffn_rd{b.ffn.read, b.ffn_norm, w.xf, w.xq};
         tp_ar_stream_step(w.streams, w.upd, nullptr, b.attn.write, b.attn.retain, g_.max_forget, &ffn_rd, 1, eps, rows,
                           E, sync, st);
+        dmark("ar_attn");
         {
             const bk::PdlScope sh_pdl(true, true);
             shared_expert_tp2(rank, w, b.moe, w.xf, rows, w.upd, true);
         }
+        dmark("sh");
         cudaStreamWaitEvent(st, join_ev, 0);
+        dmark("moe_wait");
         StreamRead nrd[2];
         const int nn = block_reads(bi + 1, nrd);
         tp_ar_stream_step(w.streams, w.upd, w.routed, b.ffn.write, b.ffn.retain, g_.max_forget, nrd, nn, eps, rows, E,
                           sync, st);
+        dmark("ar_ffn");
     }
 
     if (only_block >= 0) return;
@@ -754,8 +789,10 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         if (rank == 0) {
             if (use_vhead) vhead(hs ? r0_logits_ : logits_, r0, hs ? 0 : V);
             else if (hs) mx8_tp2(m_.head(0), w, w.xq, head, r0_logits_, st);
+            else if (basalt::volta::card()) bk::mx8_v70::mmvq(m_.head(0).w, w.xq, logits_, E, r0, V, head, st);
             else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w.xq, logits_, E, r0, V, head, st);
             bk::tp_head_finish(logits_, pick_, r1_logits_dev0_, keep_d_[0], head, r0, V, sync, st, hs, r0_logits_);
+            dmark("head");
         } else {
             if (use_vhead) vhead(r1_.logits, r1, 0);
             else mx8_tp2(m_.head(1), w, w.xq, head, r1_.logits, st);
@@ -763,6 +800,33 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
             const int ld_dst = m_.tp_link() == bk::TpLink::P2P ? V : r1;
             bk::tp_head_push(r1_.logits, peer_dst, keep_d_[1], head, r0, r1, ld_dst, sync, st, hs);
         }
+    }
+    if (prof_dec && devs.size() > 1) {
+        cudaEventSynchronize(devs.back().ev);
+        static int dec_cnt = 0;
+        if (++dec_cnt <= 5) {
+            double mlp=0, route=0, gdp=0, sdsa=0, ar_attn=0, sh=0, moe_wait=0, ar_ffn=0, hd=0;
+            for (size_t i = 1; i < devs.size(); ++i) {
+                float ms = 0;
+                cudaEventElapsedTime(&ms, devs[i - 1].ev, devs[i].ev);
+                const std::string t = devs[i].tag;
+                if (t == "mlp") mlp += ms;
+                else if (t == "route") route += ms;
+                else if (t == "gdp") gdp += ms;
+                else if (t == "sdsa") sdsa += ms;
+                else if (t == "ar_attn") ar_attn += ms;
+                else if (t == "sh") sh += ms;
+                else if (t == "moe_wait") moe_wait += ms;
+                else if (t == "ar_ffn") ar_ffn += ms;
+                else if (t == "head") hd += ms;
+            }
+            float tot = 0;
+            cudaEventElapsedTime(&tot, devs.front().ev, devs.back().ev);
+            basalt::log::info("basalt prof",
+                              "v70 tp2 dec win rows=%d head=%d keys=%lld tot=%.2fms | mlp=%.2f route=%.2f gdp=%.2f sdsa=%.2f ar_attn=%.2f sh=%.2f moe_wait=%.2f ar_ffn=%.2f head=%.2f",
+                              rows, head, (long long) keys, tot, mlp, route, gdp, sdsa, ar_attn, sh, moe_wait, ar_ffn, hd);
+        }
+        for (auto& d : devs) cudaEventDestroy(d.ev);
     }
 }
 
@@ -806,7 +870,10 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < w_.R));
     enum class Mode { Replay, Direct, Capture };
     Mode mode = Mode::Capture;
-    if (graphs_.count(key) && r1_.graphs.count(key)) {
+    static const bool force_direct = std::getenv("BASALT_V70_PROF_DEC") && std::getenv("BASALT_V70_PROF_DEC")[0] == '1';
+    if (force_direct) {
+        mode = Mode::Direct;
+    } else if (graphs_.count(key) && r1_.graphs.count(key)) {
         mode = Mode::Replay;
         graph_lru_[key] = ++graph_use_;
     } else if (nocapture_.count(key) != 0 || (skip_first && direct_.insert(key).second)) {
@@ -955,7 +1022,9 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
             if (!m_.tp_gate().arrive(0)) return;
             if (recompute) {
                 bk::native_quantize_q8_1(tap_ + (size_t) row_off * E, w_.xq, E, T, stream_);
-                if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
+                if (basalt::volta::card())
+                    bk::mx8_v70::mmvq(m_.head(0).w, w_.xq, hs ? r0_logits_ : logits_, E, r0, hs ? r0 : V, T, stream_);
+                else if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
                 else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
             }
             bk::tp_wait_logits(m_.tp_dec(0), stream_);
@@ -976,7 +1045,9 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
             if (!m_.tp_gate().arrive(1)) return;
             if (recompute) {
                 bk::native_quantize_q8_1(r1_.tap + (size_t) row_off * E, r1_.w.xq, E, T, r1_.stream);
-                bk::native_mxfp8_mmvq(m_.head(1).w, r1_.w.xq, r1_.logits, E, r1, T, r1_.stream);
+                if (basalt::volta::card())
+                    bk::mx8_v70::mmvq(m_.head(1).w, r1_.w.xq, r1_.logits, E, r1, r1, T, r1_.stream);
+                else bk::native_mxfp8_mmvq(m_.head(1).w, r1_.w.xq, r1_.logits, E, r1, T, r1_.stream);
             }
             const bool p2p = m_.tp_link() == bk::TpLink::P2P;
             float* peer_dst = p2p ? (hs ? logits_ : logits_ + r0) : r1_logits_dev1_;

@@ -131,6 +131,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
 
 class Session;
 struct TpPrompt;
+struct TpPromptV70;
 
 /// --gpu-mode tensor: the pair's prompt path (prompt_tp2.cpp). Its buffers and staging are borrowed from the expert store's
 /// copies on both cards while prompts are read and given back when the conversation decodes again (end).
@@ -155,9 +156,14 @@ public:
 private:
     bool begin(int rows, bool& windows, std::string& err);
     void destroy();
+    bool begin_v70(int rows, bool& windows, std::string& err);
+    bool run_pass_v70(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, const std::function<bool()>& stop,
+                      bool& windows, std::string& err);
+    void destroy_v70();
 
     Mistral5Model& m_;
     std::unique_ptr<TpPrompt> tp_;
+    TpPromptV70* v70_ = nullptr;
     bool began_ = false;
     int rows_ = 0;           // the open buffers' rows
     int fit_ = kMaxChunk;    // the widest buffers the cards had room for in this read

@@ -162,7 +162,9 @@ struct TpExpertStore::Impl {
     size_t tab_n() const { return (size_t) NL * NE; }
     int ranked(int l, int r) const { return rank.empty() ? r : rank[(size_t) l * NE + r]; }
     uint64_t blob_bytes(int l) const { return cfg.layers[(size_t) l].blob_bytes; }
-    const uint8_t* host_blob(int l, int e) const { return ram[(size_t) l].data() + (size_t) e * blob_bytes(l); }
+    const uint8_t* host_blob(int l, int e) const {
+        return (size_t) l < ram.size() ? ram[(size_t) l].data() + (size_t) e * blob_bytes(l) : nullptr;
+    }
     bool is_mtp_slot(int r, int32_t s) const { return mtp && s >= main_slots[r]; }
     bool live(int r, int32_t s) const {
         if (s < 0) return false;
@@ -388,7 +390,7 @@ struct TpExpertStore::Impl {
             for (const int e : uniq) {
                 const size_t idx = (size_t) l * NE + e;
                 core::policy::count_look(looks[idx]);
-                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] &&
+                if (!ram.empty() && owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] &&
                     core::policy::count_use(uses[idx], kAdmitUses))
                     cand.push_back(e);
             }

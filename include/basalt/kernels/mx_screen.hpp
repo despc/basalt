@@ -39,6 +39,7 @@ struct alignas(16) MxScreenPartial {
 /// Runs the 2-bit screen + exact rescore on one shard of rows, writing its 16-byte `MxScreenPartial` (device pointer)
 /// for cross-rank reduction (`tp_draft_screen_reduce`). Capturable.
 void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
-                            const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream);
+                            const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream,
+                            bool v70 = false);
 
 }  // namespace basalt::kernels

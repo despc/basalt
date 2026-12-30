@@ -12,21 +12,21 @@
 
 namespace basalt::models::mistral5 {
 
-bool Mistral5Model::arrange_v70(std::string& err) {
+bool Mistral5Model::arrange_v70(int rank, std::string& err) {
     namespace v70 = basalt::kernels::mx8_v70;
     std::vector<Mx8*> all;
     const auto attention = [&](SdsaWeights& s) { all.insert(all.end(), {&s.qkv, &s.out, &s.idx_q}); };
     const auto experts = [&](MoeWeights& m) { all.insert(all.end(), {&m.sh_up, &m.sh_down}); };
-    for (BlockWeights& b : blocks_[0]) {
+    for (BlockWeights& b : blocks_[rank]) {
         all.insert(all.end(), {&b.gdp.in, &b.gdp.out, &b.up, &b.down});
         attention(b.sdsa);
         experts(b.moe);
     }
-    all.push_back(&mtp_w_[0].eh);
-    attention(mtp_w_[0].sdsa);
-    experts(mtp_w_[0].moe);
-    all.push_back(&head_[0]);
-    all.push_back(&dhead_[0]);
+    all.push_back(&mtp_w_[rank].eh);
+    attention(mtp_w_[rank].sdsa);
+    experts(mtp_w_[rank].moe);
+    all.push_back(&head_[rank]);
+    all.push_back(&dhead_[rank]);
     all.erase(std::remove_if(all.begin(), all.end(), [](const Mx8* m) { return !m->w || m->v70; }), all.end());
 
     // the card is nearly full by now: a buffer of a fair size if it has one, else of the least

@@ -215,7 +215,8 @@ private:
     void* device_buf(uint64_t bytes, int rank = 0);
     void* dense_buf(uint64_t bytes);
     bool pack_paired_downs(int rank, std::string& err);
-    bool arrange_v70(std::string& err);   ///< (Lapilli) model_v70.cpp: every MXFP8 matrix in a V100's order, once
+    bool arrange_v70(int rank, std::string& err);   ///< (Lapilli) model_v70.cpp: every MXFP8 matrix of `rank` in a V100's order, once
+    bool arrange_v70(std::string& err) { return arrange_v70(0, err); }
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 

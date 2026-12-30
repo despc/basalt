@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace basalt::core {
@@ -31,6 +32,22 @@ inline bool alloc_mapped_or_vram(uint64_t bytes, LoadItem& it, const char* log_t
     it.host = nullptr;
     it.dev = nullptr;
     void* host = nullptr;
+    const char* force_vram = std::getenv("BASALT_VRAM_EMBD");
+    const bool prefer_vram = force_vram && force_vram[0] == '1';
+    if (prefer_vram) {
+        if (void* d = alloc_vram(bytes)) {
+            int dev = 0;
+            (void) cudaGetDevice(&dev);
+            out.dev = d;
+            out.device = dev;
+            it.dev = d;
+            it.device = dev;
+            basalt::log::info(log_tag, "BASALT_VRAM_EMBD=1: kept %llu MiB for %s in VRAM",
+                              (unsigned long long) (bytes >> 20), what);
+            return true;
+        }
+        (void) cudaGetLastError();
+    }
     if (try_pin(&host, (size_t) bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         (void) cudaGetLastError();
         void* d = alloc_vram(bytes);

@@ -57,6 +57,11 @@ void mmvq_rows(const uint8_t* w, const void* x_q8_1, int K, const int* list, con
 /// Rows ids[0 .. n) (on the card) of the arranged matrix `from` to rows at .. at + n of the arranged matrix `to`, both of K values a row.
 void gather_rows(const uint8_t* from, const int32_t* ids, int64_t n, uint8_t* to, int64_t at, int64_t K, void* stream);
 
+/// TP=2 variant of gather_rows: gathers arranged rows from vocab-sharded `(h0, h1)` (with `r0` rows on rank 0,
+/// contiguous halves or 128-row `striped`) into `to` starting at row `at`.
+void gather_rows_tp2(const uint8_t* h0, const uint8_t* h1, int64_t r0, bool striped, const int32_t* ids, int64_t n,
+                     uint8_t* to, int64_t at, int64_t K, void* stream);
+
 /// For the parity test and its --bench: warps a block (4 or 8; 0: the product's own) and steps held in shared memory at a time (a multiple of
 /// 4; 0: its own).  The bits are the same.
 void force_plan(int warps, int held);

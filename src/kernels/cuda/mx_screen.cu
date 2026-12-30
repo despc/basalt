@@ -201,13 +201,15 @@ void launch_top1(const uint4* wq, const uint32_t* sc, const void* head, const vo
 }
 template <int N_IN, bool MAPPED>
 void launch_partial(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in, int64_t n_rows,
-                    const int32_t* map, float2* cand, float2* part, Picked* pk, MxScreenPartial* out, cudaStream_t s) {
+                    const int32_t* map, float2* cand, float2* part, Picked* pk, MxScreenPartial* out, cudaStream_t s,
+                    bool v70) {
     const int tiles = (int) px::tiles(n_rows);
     launch_pdl(mx_screen_score_kernel<N_IN, MAPPED>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, (const px::X81*) x_q8_1,
                (int) n_rows, map, cand, part);
     // an all-masked shard's id goes to the partial's (the pick kernel then writes the whole partial)
     launch_pdl(mx_screen_collect_kernel<MAPPED>, dim3(1), dim3(512), 0, s, tiles, (const float2*) cand, map, pk, &out->id);
-    native_mxfp8_mmvq_rows(head, x_q8_1, n_in, pk->list, &pk->count, kCap, 1, pk->ex, s);
+    if (v70) mx8_v70::mmvq_rows((const uint8_t*) head, x_q8_1, n_in, pk->list, &pk->count, kCap, pk->ex, s);
+    else native_mxfp8_mmvq_rows(head, x_q8_1, n_in, pk->list, &pk->count, kCap, 1, pk->ex, s);
     launch_pdl(mx_screen_pick_partial_kernel<MAPPED>, dim3(1), dim3(32), 0, s, tiles, (const float2*) part, map,
                (const Picked*) pk, out);
 }
@@ -238,7 +240,7 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
 }
 
 void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
-                            const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream) {
+                            const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream, bool v70) {
     check_width(n_in, "mx_screen_top1_partial");
     const cudaStream_t s = (cudaStream_t) stream;
     float2* cand = (float2*) scratch;
@@ -246,7 +248,7 @@ void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const vo
     Picked* pk = (Picked*) ((char*) scratch + picked_at(n_rows));
     const uint4* wq = (const uint4*) screen;
     const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
-#define MX_PART(N, M) launch_partial<N, M>(wq, sc, head_mxfp8, x_q8_1, n_in, n_rows, map, cand, part, pk, out_partial, s)
+#define MX_PART(N, M) launch_partial<N, M>(wq, sc, head_mxfp8, x_q8_1, n_in, n_rows, map, cand, part, pk, out_partial, s, v70)
     if (map) {
         if (n_in == 2048) MX_PART(2048, true);
         else if (n_in == 3072) MX_PART(3072, true);

@@ -7,6 +7,7 @@
 #include "basalt/core/tp_prompt_coord.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/row_norm.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/log.hpp"
 #include "models/mistral5/prompt_tp2_sp.hpp"
 
@@ -71,7 +72,8 @@ bool TpPromptPath::init(std::string& err) {
         err = !ok0 ? e0 : e1;
         return false;
     }
-    m_.tp_worker().run_pair([&] { warm_rank_pf(m_, tp_->rk[0], 0); }, [&] { warm_rank_pf(m_, tp_->rk[1], 1); });
+    if (!basalt::volta::card())
+        m_.tp_worker().run_pair([&] { warm_rank_pf(m_, tp_->rk[0], 0); }, [&] { warm_rank_pf(m_, tp_->rk[1], 1); });
     if (cudaHostAlloc((void**) &tp_->io_h, (size_t) (2 * kMaxChunk + kMaxPass * 2 * m_.verify_rows()) * 4, cudaHostAllocPortable) !=
         cudaSuccess) {
         tp_->io_h = nullptr;
@@ -83,6 +85,7 @@ bool TpPromptPath::init(std::string& err) {
 }
 
 void TpPromptPath::destroy() {
+    destroy_v70();
     if (!tp_) return;
     std::string ignored;
     (void) end(ignored);
@@ -153,6 +156,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         windows = true;
         return true;
     };
+    if (basalt::volta::card()) return fallback();
 
     // Exact disjoint 50/50 staging count per rank: resident experts stay on their GPU, CPU experts balance to 256/256.
     auto most_off_pair = [&](int& m0, int& m1) {
@@ -389,6 +393,10 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
 
 bool TpPromptPath::end(std::string& err) {
     if (!began_) return true;
+    if (v70_) {
+        destroy_v70();
+        return true;
+    }
     began_ = false;
     TpWorker& worker = m_.tp_worker();
     auto cleanup = [&](int r) {
@@ -415,6 +423,7 @@ bool TpPromptPath::end(std::string& err) {
 
 bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
                             const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
+    if (basalt::volta::card()) return run_pass_v70(sess, tokens, rows, pos0, stop_fn, windows, err);
     if (!begin(rows, windows, err)) return false;
     if (windows) return true;
 

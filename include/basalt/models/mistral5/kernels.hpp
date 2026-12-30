@@ -432,6 +432,8 @@ void bf16_to_f32_bulk(const uint16_t* x, float* y, int64_t n, void* stream);
 /// RMSNorm over split BF16 halves `lo`/`hi` (`rows` x `width`), writing rank's `width/2` half directly as BF16.
 void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const float* norm, int rows, int width,
                                  int rank, float eps, uint16_t* out_bf16, void* stream);
+void rms_norm_bf16_halves_kshard_f16(const uint16_t* lo, const uint16_t* hi, const float* norm, int rows, int width,
+                                     int rank, float eps, uint16_t* out_f16, void* stream);
 
 /// 2-GPU P2P reduction of sharded draft-head `MxScreenPartial` (16 bytes per rank) into identical `(out_id, out_prob)`
 /// on both ranks over `sync`'s 4-slot ring. Graph-capture & PDL safe.

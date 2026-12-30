@@ -6,7 +6,9 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/mx8_v70.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -32,7 +34,8 @@ bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged
     embed_rows(m_.embedding(), w.io, rows, E, w.xr, st);
     mtp_concat(w.xr, h, mt.enorm, mt.hnorm, g_.rms_eps, rows, E, w.proj, st);
     bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
-    bk::native_mxfp8_mmvq(mt.eh.w, w.xq, w.xf, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
+    if (basalt::volta::card()) bk::mx8_v70::mmvq(mt.eh.w, w.xq, w.xf, (int) mt.eh.K, (int) mt.eh.rows, mt.eh.rows, rows, st);
+    else bk::native_mxfp8_mmvq(mt.eh.w, w.xq, w.xf, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
     bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, st);
     sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, true, false);
     const cudaError_t ce = cudaGetLastError();
@@ -64,7 +67,8 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         embed_rows(m_.embedding(), tok, 1, E, w.xa, st);
         mtp_concat(w.xa, j == 0 ? ds.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds.cat, st);
         bk::native_quantize_q8_1(ds.cat, w.xq, (int) mt.eh.K, 1, st);
-        bk::native_mxfp8_mmvq(mt.eh.w, w.xq, ds.x, (int) mt.eh.K, (int) mt.eh.rows, 1, st);
+        if (basalt::volta::card()) bk::mx8_v70::mmvq(mt.eh.w, w.xq, ds.x, (int) mt.eh.K, (int) mt.eh.rows, mt.eh.rows, 1, st);
+        else bk::native_mxfp8_mmvq(mt.eh.w, w.xq, ds.x, (int) mt.eh.K, (int) mt.eh.rows, 1, st);
 
         // the experts' and the mixer's norms of the one row (w.xa is free once mtp_concat has read it)
         bk::rms_norm_rows(ds.x, mt.moe.norm, 1, E, eps, w.xr, st);
@@ -101,7 +105,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         // (token_id, prob) on both ranks.
         float* lp = ds.lp + (size_t) j * bk::kLogprobStride;
         bk::mx_screen_top1_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen,
-                                   partial, st);
+                                   partial, st, head.v70);
         tp_draft_screen_reduce(partial, ds.io + kMaxDrafts + 1 + j, rank == 0 ? lp : nullptr, sync, st);
     }
 }
@@ -132,7 +136,8 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     embed_rows(m_.embedding(), pick, rows, E, w.xa, st);
     mtp_concat(w.xa, rank == 0 ? tap_ : r1_.tap, mt.enorm, mt.hnorm, eps, rows, E, w.proj, st);
     bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
-    bk::native_mxfp8_mmvq(mt.eh.w, w.xq, x, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
+    if (basalt::volta::card()) bk::mx8_v70::mmvq(mt.eh.w, w.xq, x, (int) mt.eh.K, (int) mt.eh.rows, mt.eh.rows, rows, st);
+    else bk::native_mxfp8_mmvq(mt.eh.w, w.xq, x, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
     bk::rms_norm_rows(x, mt.moe.norm, rows, E, eps, w.xr, st);
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
@@ -160,7 +165,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     tp_accept_row(pick, w.io, rows, w.hn, E, ds.hin, out, st);
     bk::native_quantize_q8_1(ds.hin, w.xq, E, 1, st);
     bk::mx_screen_top1_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen, partial,
-                               st);
+                               st, head.v70);
     tp_draft_screen_reduce(partial, out + 1, reinterpret_cast<float*>(out + 2), sync, st);
 }
 

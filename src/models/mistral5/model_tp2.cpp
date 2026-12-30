@@ -11,8 +11,10 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/mx8_v70.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/kernels/volta_card.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
@@ -583,10 +585,12 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         it.off = t->offset;
         it.bytes = t->bytes;
         core::MappedTable embd;
-        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt mistral5", "the token embedding",
-                                        [&](uint64_t) -> void* { return nullptr; }, embd, err) ||
-            !embd.host)
-            return fail("gpu-mode tensor requires page-locked mapped host RAM for token_embd (" + err + ")");
+        if (!core::alloc_mapped_or_vram(
+                t->bytes, it, "basalt mistral5", "the token embedding",
+                [&](uint64_t b) -> void* { return tp_link_ == bk::TpLink::P2P ? device_buf(b, 0) : nullptr; },
+                embd, err) ||
+            (!embd.host && !embd.dev))
+            return fail("gpu-mode tensor requires mapped host RAM (or P2P VRAM) for token_embd (" + err + ")");
         embd_host_ = static_cast<uint16_t*>(embd.host);
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
@@ -840,11 +844,12 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
 
     basalt::log::info("basalt mistral5",
                       "gpu-mode tensor (GPU %d + GPU %d, link %s): %.2f GiB dense/card, experts %.2f + %.2f GiB on cards (%lld + %lld slots), "
-                      "%.2f GiB in RAM, embedding %.2f GiB in RAM; context %lld, %s KV%s",
+                      "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
                       device_, dev1_, bk::tp_link_name(tp_link_), (double) weight_bytes_ / (double) kGiB,
                       (double) tp_experts_->gpu_bytes(0) / (double) kGiB, (double) tp_experts_->gpu_bytes(1) / (double) kGiB,
                       (long long) tp_experts_->gpu_slots(0), (long long) tp_experts_->gpu_slots(1),
                       (double) tp_experts_->ram_bytes() / (double) kGiB, (double) V * E * 2 / (double) kGiB,
+                      embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, kv_ == KvFmt::Fp8 ? "fp8" : "int8",
                       mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
@@ -932,9 +937,15 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
             [&] { bk::mx_vproxy_pack(head_[1].w, (int) pack_.geo.n_embd, head_[1].rows, vproxy_[1], nullptr); p1 = cudaDeviceSynchronize() == cudaSuccess; });
         if (!p0 || !p1) return {model::Status::Error, "mistral5: tensor-mode sharded mx_vhead proxy pack failed"};
     }
-    bool dp0 = false, dp1 = false; std::string de0, de1;
-    tp_worker_->run_pair([&] { dp0 = pack_paired_downs(0, de0); }, [&] { dp1 = pack_paired_downs(1, de1); });
-    if (!dp0 || !dp1) return {model::Status::Error, "mistral5: " + (!dp0 ? de0 : de1)};
+    if (!basalt::volta::card()) {
+        bool dp0 = false, dp1 = false; std::string de0, de1;
+        tp_worker_->run_pair([&] { dp0 = pack_paired_downs(0, de0); }, [&] { dp1 = pack_paired_downs(1, de1); });
+        if (!dp0 || !dp1) return {model::Status::Error, "mistral5: " + (!dp0 ? de0 : de1)};
+    } else {
+        bool v0 = false, v1 = false; std::string ve0, ve1;
+        tp_worker_->run_pair([&] { v0 = arrange_v70(0, ve0); }, [&] { v1 = arrange_v70(1, ve1); });
+        if (!v0 || !v1) return {model::Status::Error, "mistral5: " + (!v0 ? ve0 : ve1)};
+    }
 
     if (!shared_init_tp2(err)) return {model::Status::Error, "mistral5: " + err};
     auto s = make_session(*this, err);
@@ -962,9 +973,15 @@ void Mistral5Model::draft_ctx_tp2(const int32_t* prompt, int64_t n, int32_t pick
         tp_worker_->run([&] {
             const cudaStream_t s = stream_[1];
             cudaMemcpyAsync(dctx_ids_[1] + off, dctx_host_ + off, (size_t) k * 4, cudaMemcpyHostToDevice, s);
-            gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, rb, dctx_ids_[1] + off, k,
-                            const_cast<uint8_t*>(dhead_[1].w) + local_at * rb, s, bk::tp_head_striped(pack_.geo.n_vocab));
-            bk::mx_screen_pack_rows(dhead_[1].w, (int) pack_.geo.n_embd, dhead_[1].rows, local_at, k, head_screen_[1], s);
+            if (head_[0].v70)
+                bk::mx8_v70::gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, bk::tp_head_striped(pack_.geo.n_vocab),
+                                             dctx_ids_[1] + off, k, const_cast<uint8_t*>(dhead_[1].w), local_at,
+                                             head_[0].K, s);
+            else
+                gather_rows_tp2(head_[0].w, head_[1].w, head_[0].rows, rb, dctx_ids_[1] + off, k,
+                                const_cast<uint8_t*>(dhead_[1].w) + local_at * rb, s, bk::tp_head_striped(pack_.geo.n_vocab));
+            bk::mx_screen_pack_rows(dhead_[1].w, (int) pack_.geo.n_embd, dhead_[1].rows, local_at, k, head_screen_[1], s,
+                                    dhead_[1].v70);
             cudaMemcpyAsync(dmap_[1] + local_at, dctx_ids_[1] + off, (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
         });
     } else {
