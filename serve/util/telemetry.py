@@ -446,13 +446,13 @@ class Telemetry:
                           "disk_read_mb": None}       # a sample's keys, before the first sample
         self.hist = {k: collections.deque(maxlen=HISTORY) for k in SERIES}
         self.slot_hist = collections.deque(maxlen=HISTORY)     # per sample: each slot's tok/s
+        indices = list(dict.fromkeys(gpu_indices or [0]))
         visible = os.environ.get("CUDA_VISIBLE_DEVICES")
         vis_map = ([int(x) for x in visible.split(",")]
                    if (visible is not None and all(x.strip().isascii() and x.strip().isdigit() for x in visible.split(",")))
                    else None)
-        def _phys(idx):
-            return vis_map[idx] if (vis_map is not None and 0 <= idx < len(vis_map)) else idx
-        self.gpus = [(i, g) for i, g in ((i, gpu_factory(_phys(i))) for i in dict.fromkeys(gpu_indices or [0])) if g.ok()]
+        remap = vis_map is not None and all(0 <= i < len(vis_map) for i in indices) and any(i not in vis_map for i in indices)
+        self.gpus = [(i, g) for i, g in ((i, gpu_factory(vis_map[i] if remap else i)) for i in indices) if g.ok()]
         self.gpu_hist = {i: {k: collections.deque(maxlen=HISTORY) for k in GPU_SERIES} for i, _ in self.gpus}
         try:
             import psutil  # noqa: F401
