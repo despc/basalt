@@ -6,12 +6,12 @@
 
 const BENCH_ORDER = ["conv", "struct", "prose", "prefill"];
 const BENCH_PROMPTS = {
-  conv: "Explain how a B-tree differs from an LSM tree, with a worked example of each. About 600 words.",
-  struct: 'Output a JSON array of 200 objects, no prose, no fence. Keys in order: "id" (1..200), "name" ("item_"+id), "category" (cycle alpha,beta,gamma,delta), "value" (id*7), "active" (true if id even), "tags" (["t1","t2"]). Start with [ end with ].',
-  prose: "Write an essay on the Odyssey.",
+  conv: "Explain how a B-tree differs from an LSM tree, with detailed worked examples of inserts, updates, deletes, range scans, compaction strategies, write/read/space amplification math, and pseudocode. Write an exhaustive ~4500-word technical deep dive without summarizing or stopping early.",
+  struct: 'Output a JSON array of 350 objects, no prose, no fence. Keys in order: "id" (1..350), "name" ("item_"+id), "category" (cycle alpha,beta,gamma,delta), "value" (id*7), "active" (true if id even), "tags" (["t1","t2"]). Start with [ end with ].',
+  prose: "Write an exhaustive ~4500-word essay and book-by-book literary analysis of Homer's Odyssey covering all 24 books in rich detail. Do not summarize or stop early.",
 };
-const BENCH_PARAMS = { conv: [1200, 0.6], struct: [8192, 0], prose: [1200, 0.6] };
-const BENCH_FILLER_CHARS = 32700;   // ~16.7k Qwen tokens, the size bench.sh reads from /etc/services
+const BENCH_PARAMS = { conv: [5000, 0.6], struct: [5000, 0], prose: [5000, 0.6] };
+const BENCH_FILLER_CHARS = 233100;   // ~100k Mistral5 tokens (~118k Qwen tokens)
 
 const benchPayload = (id, model) => ({ model, messages: [{ role: "user", content: BENCH_PROMPTS[id] }],
   max_tokens: BENCH_PARAMS[id][0], temperature: BENCH_PARAMS[id][1], chat_template_kwargs: { enable_thinking: false } });
@@ -89,7 +89,10 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
     const msg = run && run.msg ? t(run.msg.key, run.msg.params) : !r ? t("bench.noModel") : run && run.active ? phase : "";
     return `<div class="bnp" role="dialog" aria-modal="true" aria-label="${esc(t("topbar.bench"))}" tabindex="-1">`
       + `<div class="bh"><h2>${esc(t("bench.title"))}</h2><button type="button" class="xb" id="bn-close" aria-label="${esc(t("topbar.close"))}">${ICON_CLOSE}</button></div>`
-      + `<dl class="bm"><dt>${esc(t("bench.model"))}</dt><dd>${esc(rig.model || "-")}</dd><dt>${esc(t("bench.gpu"))}</dt><dd>${esc(rig.gpu || "-")}</dd></dl>`
+      + `<dl class="bm"><dt>${esc(t("bench.model"))}</dt><dd>${esc(rig.model || "-")}</dd><dt>${esc(t("bench.gpu"))}</dt><dd>${esc(rig.gpu || "-")}</dd>`
+      + (rig.ram ? `<dt>${esc(t("bench.ram"))}</dt><dd>${esc(rig.ram)}</dd>` : "")
+      + (rig.cpuName ? `<dt>${esc(t("bench.cpu"))}</dt><dd>${esc(rig.cpuName)}</dd>` : "")
+      + `</dl>`
       + `<p class="bi">${esc(t("bench.intro"))}</p><div class="bt">${BENCH_ORDER.map(rowHtml).join("")}</div>`
       + `<div class="bf"><p class="bs" id="bn-msg" role="status">${esc(msg)}</p>${act}</div></div>`;
   }
@@ -169,8 +172,8 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
   function open(rigFn, fresh) {
     close();
     getRig = rigFn;
-    const prev = saved();
-    if (prev && !fresh) { show(prev); return; }
+    const prev = saved(), cur = getRig();
+    if (prev && !fresh && prev.model === cur.model && prev.gpu === cur.gpu && prev.cpu === cur.cpu) { show(prev); return; }
     returnTo = document.activeElement;
     run = null;
     host = document.createElement("div"); host.className = "scrim";

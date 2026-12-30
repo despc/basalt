@@ -21,7 +21,15 @@ function modelGpus(state, id) {
   const used = all.filter(g => want.has(key(g)));
   return want.size && used.length === want.size ? used : all;
 }
-const gpuNames = (state, id) => modelGpus(state, id).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
+const gpuPcie = (state, g) => {
+  const live = ((state && state.hardware && state.hardware.gpus) || []).find(x => x.index === g.index);
+  const gen = live && (live.pcie_gen_max || live.pcie_gen), w = live && live.pcie_width;
+  return gen && w ? ` (PCIe ${gen}.0 x${w})` : "";
+};
+const gpuNames = (state, id) => modelGpus(state, id).map(g => {
+  const name = shortGpu(g.name);
+  return name ? name + gpuPcie(state, g) : "";
+}).filter(Boolean).join(" + ");
 
 /* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
    its fallback all use that rule ---- */
@@ -217,13 +225,21 @@ const BTBar = (function () {
   }
   // ready: a model loaded and awake to run against; busy: a request reading, generating or waiting
   function rig() {
-    const st = (M && M.hardware_static) || {}, hw = (M && M.hardware) || {}, live = (M && M.live) || {};
-    const ram = isNum(hw.ram_total) && hw.ram_total > 0 ? `${Math.round(hw.ram_total / 1024 ** 3)} GB RAM` : "";
-    const cpu = [shortCpu(st.cpu_name), ram].filter(Boolean).join("  /  ");
+    const st = (M && M.hardware_static) || {}, hw = (M && M.hardware) || {}, live = (M && M.live) || {}, eng = (M && M.engine) || {};
+    const ramTotal = isNum(hw.ram_total) && hw.ram_total > 0 ? Math.round(hw.ram_total / 1024 ** 3) : null;
+    const basaltBytes = isNum(eng.rss_bytes) && eng.rss_bytes > 0 ? eng.rss_bytes
+      : (hw.ram_parts && isNum(hw.ram_parts.experts) && hw.ram_parts.experts > 0 ? hw.ram_parts.experts : null);
+    const basaltGib = basaltBytes != null ? (basaltBytes / 1024 ** 3).toFixed(1) : null;
+    const ram = ramTotal != null ? `${ramTotal} GB RAM` : "";
+    const ramDetail = ramTotal != null
+      ? (basaltGib != null ? `${ramTotal} GiB (Basalt: ${basaltGib} GiB)` : `${ramTotal} GiB`)
+      : (basaltGib != null ? `Basalt: ${basaltGib} GiB` : "");
+    const cpuName = shortCpu(st.cpu_name) || "";
+    const cpu = [cpuName, ramDetail || ram].filter(Boolean).join("  /  ");
     const m = M && (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
     const gpu = gpuNames(M, m ? m.id : "");
     const busy = live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0;
-    return { model: m ? m.id : "", ready: !!m && live.state !== "asleep", busy, gpu, cpu, build: buildOf(M && M.build, ((M && M.engine) || {}).lapilli) };
+    return { model: m ? m.id : "", ready: !!m && live.state !== "asleep", busy, gpu, cpu, cpuName, ram: ramDetail, build: buildOf(M && M.build, ((M && M.engine) || {}).lapilli) };
   }
 
   /* ---- markup ---- */
