@@ -207,14 +207,16 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.act_stride = (p.act_stride + 63) / 64 * 64;
     const cpu::PoolAffinity aff = cfg.pool_affinity_given ? cfg.pool_affinity : cpu::PoolAffinity::All;
     p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
-    // the RAM tier: every expert of every layer, one span a layer, read in the start's one pass
-    for (int l = 0; l < p.NL; ++l) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
+    // the RAM tier: main MoE layers only (the MTP layer is 100% GPU-resident and refilled from the pack file on demand,
+    // saving ~1.54 GiB of pinned host RAM on 64 GiB machines).
+    const int ram_nl = p.mtp ? p.NM : p.NL;
+    for (int l = 0; l < ram_nl; ++l) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
     if (!tp_ram_fits(p.ram_total, cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging,
                      platform::ram_reserve(), err)) return false;
     const bool huge = !core::pin_reaches_cma(p.ram_total);
-    p.ram.resize((size_t) p.NL);
+    p.ram.resize((size_t) ram_nl);
     const int file = reads.file_fd(cfg.fd);
-    for (int l = 0; l < p.NL; ++l) {
+    for (int l = 0; l < ram_nl; ++l) {
         const uint64_t span = p.blob_bytes(l) * (uint64_t) p.NE;
         if (!p.ram[(size_t) l].allocate(span, true, huge, /*all_devices=*/true))
             return refuse(err, "cannot allocate the RAM expert tier (" + std::to_string(p.ram_total >> 20) + " MiB)");
@@ -262,12 +264,12 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     p.pins = core::pin_ram_spans(p.ram, /*mapped=*/false);
     p.pinned.assign((size_t) p.NL, 0);
     int unpinned = 0;
-    for (size_t l = 0; l < (size_t) p.NL; ++l) {
+    for (size_t l = 0; l < p.ram.size(); ++l) {
         p.pinned[l] = l < p.pins.size() && (p.pins[l].registered_bytes > 0 || p.ram[l].allocation_pinned());
         unpinned += !p.pinned[l];
     }
     if (unpinned)
-        basalt::log::warn("basalt mistral5", "tensor-mode experts: %d of %d RAM layers not pinned (never promoted)", unpinned, p.NL);
+        basalt::log::warn("basalt mistral5", "tensor-mode experts: %d of %zu RAM layers not pinned (never promoted)", unpinned, p.ram.size());
     p.acts = (uint8_t*) platform::alloc_aligned(p.act_stride * (size_t) p.rows_cap, 64);
     if (!p.acts) return refuse(err, "cannot allocate the CPU activations");
     if (!p.alloc_tables(worker, err)) return false;
@@ -283,7 +285,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     }
     std::vector<uint64_t> bbs((size_t) p.NL);
     for (int l = 0; l < p.NL; ++l) bbs[(size_t) l] = p.blob_bytes(l);
-    p.sparse_down_on = tp_ex_sparse::enable_sparse_down(p.NL, p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
+    p.sparse_down_on = tp_ex_sparse::enable_sparse_down((int) p.ram.size(), p.NE, p.width, p.cfg.n_ff_exp, bbs, p.ram, p.fmt,
                                                         p.down_off, p.down_bytes);
     if (!p.fill(worker, filled, err)) return false;
     const uint64_t all = p.all_layers_mask();

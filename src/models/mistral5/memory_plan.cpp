@@ -208,10 +208,12 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;
 
-    // the expert store (TpExpertStore::open): every expert in RAM, each card's slots in what its sums leave
+    // the expert store (TpExpertStore::open): main MoE layers in RAM (MTP is GPU-resident), each card's slots in what remains
     uint64_t ram_total = 0, slot = 0;
-    for (const ExpertLayer& e : experts) {
-        ram_total += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
+    const int ram_layers = layers == g.n_moe + 1 ? g.n_moe : layers;
+    for (int li = 0; li < layers; ++li) {
+        const ExpertLayer& e = experts[(size_t) li];
+        if (li < ram_layers) ram_total += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
     const uint64_t lendable =

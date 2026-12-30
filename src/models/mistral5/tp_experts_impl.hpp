@@ -557,11 +557,13 @@ struct TpExpertStore::Impl {
         for (int p = 0; p < n_pairs; ++p) {
             const int e = ids_snap[(size_t) p], r = p / k;
             if (e < 0 || e >= NE || on_gpu[base + e]) continue;
+            const uint8_t* hb = host_blob(layer, e);
+            if (!hb) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                jobs[(size_t) j].blob = host_blob(layer, e);
+                jobs[(size_t) j].blob = hb;
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
             job.nact[job.nt] = acts + (size_t) r * act_stride;
@@ -856,6 +858,7 @@ struct TpExpertStore::Impl {
             if (!ok) return refuse(err, "peer refill: " + e);
             return true;
         }
+        std::vector<int32_t> file_slots[2];
         bool ok[2] = {true, true}; std::string e[2];
         auto go = [&](int r) {
             std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;
@@ -864,14 +867,19 @@ struct TpExpertStore::Impl {
             for (const int32_t s : slots[r]) {
                 const int l = slot_layer[r][(size_t) s], x = slot_exp[r][(size_t) s];
                 if (x < 0) continue;
+                const uint8_t* hb = host_blob(l, x);
+                if (!hb) {
+                    file_slots[r].push_back(s);
+                    continue;
+                }
                 const bool is_m = is_mtp_slot(r, s);
                 if (pinned[(size_t) l]) {
-                    dsts.push_back(slot_ptr(r, s)), srcs.push_back(host_blob(l, x)), lens.push_back((size_t) blob_bytes(l));
+                    dsts.push_back(slot_ptr(r, s)), srcs.push_back(hb), lens.push_back((size_t) blob_bytes(l));
                     ++(is_m ? batched_mtp : batched_main);
                 } else {
                     auto& c = is_m ? mtp_cache[r] : cache[r];
                     const int32_t ps = is_m ? (int32_t) (s - main_slots[r]) : s;
-                    if (!(ok[r] = c.fill_slot_queued(ps, host_blob(l, x), e[r], (int64_t) blob_bytes(l)))) return;
+                    if (!(ok[r] = c.fill_slot_queued(ps, hb, e[r], (int64_t) blob_bytes(l)))) return;
                 }
             }
             if (!dsts.empty()) {
@@ -887,6 +895,67 @@ struct TpExpertStore::Impl {
         };
         worker.run_pair([&] { const core::OnDevice on(dev[0]); go(0); }, [&] { go(1); });
         for (int r = 0; r < 2; ++r) if (!ok[r]) return refuse(err, "filling GPU " + std::to_string(dev[r]) + ": " + e[r]);
+        // File-backed slots (e.g. MTP layer when omitted from the RAM tier): pread in small pinned batches, apply
+        // col-major sparse_down permutation if active, and H2D in parallel across both cards (0 permanent RAM).
+        if (!file_slots[0].empty() || !file_slots[1].empty()) {
+            constexpr size_t kPerRank = 32;
+            uint8_t* fbuf = nullptr;
+            if (!cuda_ok(cudaHostAlloc((void**) &fbuf, 2 * kPerRank * (size_t) cfg.slot_bytes, cudaHostAllocPortable),
+                         "file refill staging", err))
+                return false;
+            bool fok = true;
+            std::string ferr;
+            size_t idx[2] = {0, 0};
+            int64_t f_main[2] = {0, 0}, f_mtp[2] = {0, 0};
+            while ((idx[0] < file_slots[0].size() || idx[1] < file_slots[1].size()) && fok) {
+                struct FItem { int32_t s; uint64_t bb; uint8_t* buf; };
+                std::vector<FItem> batch[2];
+                batch[0].reserve(kPerRank); batch[1].reserve(kPerRank);
+                for (int r = 0; r < 2 && fok; ++r) {
+                    while (idx[r] < file_slots[r].size() && batch[r].size() < kPerRank) {
+                        const int32_t s = file_slots[r][idx[r]++];
+                        const int l = slot_layer[r][(size_t) s], x = slot_exp[r][(size_t) s];
+                        if (x < 0) continue;
+                        const uint64_t bb = blob_bytes(l);
+                        uint8_t* dst_h = fbuf + ((size_t) r * kPerRank + batch[r].size()) * (size_t) cfg.slot_bytes;
+                        const uint64_t foff = cfg.experts_range.offset + cfg.layers[(size_t) l].offset + (uint64_t) x * bb;
+                        if (!platform::pread_all(cfg.fd, dst_h, bb, foff)) {
+                            ferr = "pread failed for expert " + std::to_string(x) + " of layer " + std::to_string(l);
+                            fok = false;
+                            break;
+                        }
+                        if (sparse_down_on)
+                            kernels::cpu::mxfp4_permute_down_colmajor(dst_h + down_off, width, cfg.n_ff_exp);
+                        batch[r].push_back({s, bb, dst_h});
+                        ++(is_mtp_slot(r, s) ? f_mtp[r] : f_main[r]);
+                    }
+                }
+                if (!fok || (batch[0].empty() && batch[1].empty())) break;
+                bool ok_r[2] = {true, true};
+                std::string er[2];
+                auto h2d = [&](int r) {
+                    if (batch[r].empty()) return;
+                    std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;
+                    dsts.reserve(batch[r].size()); srcs.reserve(batch[r].size()); lens.reserve(batch[r].size());
+                    for (const FItem& it : batch[r]) {
+                        dsts.push_back(slot_ptr(r, it.s)); srcs.push_back(it.buf); lens.push_back((size_t) it.bb);
+                    }
+                    if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
+                        for (size_t i = 0; i < dsts.size() && ok_r[r]; ++i)
+                            ok_r[r] = cuda_ok(cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, copy_st[r]),
+                                              "file refill H2D", er[r]);
+                    if (ok_r[r]) ok_r[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "file refill sync", er[r]);
+                };
+                worker.run_pair([&] { const core::OnDevice on(dev[0]); h2d(0); }, [&] { h2d(1); });
+                if (!ok_r[0] || !ok_r[1]) { fok = false; ferr = !ok_r[0] ? er[0] : er[1]; }
+            }
+            cudaFreeHost(fbuf);
+            for (int r = 0; r < 2; ++r) {
+                if (fok && f_main[r] > 0) cache[r].note_filled(f_main[r]);
+                if (fok && f_mtp[r] > 0) mtp_cache[r].note_filled(f_mtp[r]);
+            }
+            if (!fok) return refuse(err, "file refill: " + ferr);
+        }
         return true;
     }
 
