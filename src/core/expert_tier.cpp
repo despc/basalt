@@ -512,8 +512,51 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     }
     if (!shared_held_ && homes_.ram > 0 && homes_.file > 0 && !ram_class_caps_.empty())
         update_est_ram(tiered_ram_bytes_for(homes_, base_counts_for(per_layer_, homes_.main == 0)));
-    if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
-    if (split_.on() && homes_.main == 0 && per_layer_ > 0 && s_.gpus.cards.size() == peers_.size() + 1) {
+    if (split_.on() && split_.total() != homes_.peer) {
+        if (homes_.peer < split_.total()) {
+            split_ = core::policy::split_trim(split_, homes_.peer);
+        } else {
+            // Re-split for expanded compact peer count (per-expert STQ), keeping fast cards on hottest peer ranks.
+            std::vector<uint64_t> block_unit(blocks_.lo.size(), 0);
+            uint64_t all_unit = 0;
+            for (size_t c = 0; c < blocks_.lo.size(); ++c)
+                for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
+                    const uint64_t u = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+                    block_unit[c] += u;
+                    all_unit += u;
+                }
+            const std::vector<int> per = core::policy::split_counts(homes_.peer, block_unit, all_unit);
+            std::vector<size_t> fast_idx, slow_idx;
+            if (s_.gpus.cards.size() == peers_.size() + 1) {
+                for (size_t c = 0; c < peers_.size(); ++c) {
+                    const int maj = s_.gpus.cards[c + 1].info.cc_major;
+                    if (maj > 0 && maj < 8) slow_idx.push_back(c);
+                    else fast_idx.push_back(c);
+                }
+            }
+            if (!fast_idx.empty() && !slow_idx.empty()) {
+                split_.per = per;
+                split_.card.clear();
+                split_.at.clear();
+                auto append_group = [&](const std::vector<size_t>& idxs) {
+                    std::vector<int> gper;
+                    gper.reserve(idxs.size());
+                    for (size_t c : idxs) gper.push_back(per[c]);
+                    const core::policy::PeerSplit gs = core::policy::split_homes(gper);
+                    for (size_t r = 0; r < gs.card.size(); ++r) {
+                        split_.card.push_back((uint8_t) idxs[gs.card[r]]);
+                        split_.at.push_back(gs.at[r]);
+                    }
+                };
+                append_group(fast_idx);
+                append_group(slow_idx);
+            } else {
+                split_ = core::policy::split_homes(per);
+            }
+        }
+    }
+    if (split_.on() && homes_.main == 0 && homes_.file == 0 && s_.lead_copies && per_layer_ > 0 &&
+        s_.gpus.cards.size() == peers_.size() + 1) {
         // Main card holds `per_layer_` copy slots seeded with the hottest ranks [0, per_layer_).
         // Place those shadow-duplicated ranks on slower Volta peers so fast Blackwell peers hold
         // the hottest *non-duplicated* ranks [per_layer_, per_layer_ + fast_slots) with zero wasted overlap.

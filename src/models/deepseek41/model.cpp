@@ -309,9 +309,11 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
                type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S;
     };
     const bool all_stq = !pack_.experts.empty() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
-    s.fetch_spill_hits = gpus_.cards.size() <= 1 && (all_stq || std::all_of(s.layers.begin(), s.layers.end(), [&](const auto& layer) {
-        return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
-    }));
+    s.fetch_spill_hits = (gpus_.cards.size() <= 1 || s.gpus.mode == program::GpuMode::Peer) &&
+        (all_stq || std::all_of(s.layers.begin(), s.layers.end(), [&](const auto& layer) {
+            return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
+        }));
+    s.peer_split = gpus_.cards.size() > 2 && s.gpus.mode == program::GpuMode::Peer;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;

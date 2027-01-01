@@ -244,8 +244,7 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
         if (!preloaded_stage0) pair_issue_half_ef<(N > 32)>(wsmem[0], pair_tiles, N, 2 * b0, lane, pol);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
-            float dh0[4] = {0.f, 0.f, 0.f, 0.f};
-            float dh1[4] = {0.f, 0.f, 0.f, 0.f};
+            MmaAcc ah0, ah1;
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
@@ -264,13 +263,16 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
                     uint32_t w0[LW::NW], a[4];
                     lw.load(t0, w0);
                     lw.frag(w0, a);
-                    mma16816(dh0, a, h[i].x, h[i].y);
+                    mma16816_acc(ah0, a, h[i].x, h[i].y);
                     lw.load(t1, w0);
                     lw.frag(w0, a);
-                    mma16816(dh1, a, h[i].x, h[i].y);
+                    mma16816_acc(ah1, a, h[i].x, h[i].y);
                 }
                 __syncwarp();
             }
+            float dh0[4], dh1[4];
+            mma16816_fin(ah0, dh0);
+            mma16816_fin(ah1, dh1);
             const float s0 = __ldg(x.inv + (size_t) (inv_off0 + (uint32_t) b));
             const float s1 = __ldg(x.inv + (size_t) (inv_off1 + (uint32_t) b));
 #pragma unroll
@@ -321,8 +323,7 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
         if (!preloaded_stage0) pair_issue_half_ef<true>(wsmem[0], pair_tiles, n, 2 * b0, lane, pol);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
-            float dh0[4] = {0.f, 0.f, 0.f, 0.f};
-            float dh1[4] = {0.f, 0.f, 0.f, 0.f};
+            MmaAcc ah0, ah1;
             auto do_half = [&](int half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
                 if (has_next) pair_issue_half_ef<true>(wsmem[half ^ 1], pair_tiles, n, 2 * b + half + 1, lane, pol);
@@ -340,10 +341,10 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
                     uint32_t w0[LW::NW], a[4];
                     load_pair_words<KIND, W>(lw, t0, w0);
                     pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
-                    mma16816(dh0, a, h[i].x, h[i].y);
+                    mma16816_acc(ah0, a, h[i].x, h[i].y);
                     load_pair_words<KIND, W>(lw, t1, w0);
                     pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
-                    mma16816(dh1, a, h[i].x, h[i].y);
+                    mma16816_acc(ah1, a, h[i].x, h[i].y);
                 }
                 __syncwarp();
             };
@@ -354,6 +355,9 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
 #pragma unroll 1
                 for (int half = 0; half < 2; ++half) do_half(half);
             }
+            float dh0[4], dh1[4];
+            mma16816_fin(ah0, dh0);
+            mma16816_fin(ah1, dh1);
             const float s0 = __ldg(x.inv + (size_t) (inv_off0 + (uint32_t) b));
             const float s1 = __ldg(x.inv + (size_t) (inv_off1 + (uint32_t) b));
 #pragma unroll
@@ -448,10 +452,7 @@ __device__ __forceinline__ void band_pair_cpasync_wide_impl(
         if (!preloaded_stage0) pair_issue_half_ef<kOver32>(wsmem[0], pair_tiles, n, 2 * b0, lane, pol);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
-            float dh0[4] = {0.f, 0.f, 0.f, 0.f};
-            float dl0[4] = {0.f, 0.f, 0.f, 0.f};
-            float dh1[4] = {0.f, 0.f, 0.f, 0.f};
-            float dl1[4] = {0.f, 0.f, 0.f, 0.f};
+            MmaAcc ah0, al0, ah1, al1;
 #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
@@ -475,12 +476,12 @@ __device__ __forceinline__ void band_pair_cpasync_wide_impl(
                         uint32_t w0[WL::NW], a[4];
                         lw.load(t0, w0);
                         lw.frag(w0, mult, mask0, mask1, a);
-                        mma16816(dh0, a, h[i].x, h[i].y);
-                        mma16816(dl0, a, l[i].x, l[i].y);
+                        mma16816_acc(ah0, a, h[i].x, h[i].y);
+                        mma16816_acc(al0, a, l[i].x, l[i].y);
                         lw.load(t1, w0);
                         lw.frag(w0, mult, mask0, mask1, a);
-                        mma16816(dh1, a, h[i].x, h[i].y);
-                        mma16816(dl1, a, l[i].x, l[i].y);
+                        mma16816_acc(ah1, a, h[i].x, h[i].y);
+                        mma16816_acc(al1, a, l[i].x, l[i].y);
                     }
                 } else {
                     if (has_next) cp_async_wait<1>();
@@ -496,16 +497,21 @@ __device__ __forceinline__ void band_pair_cpasync_wide_impl(
                         uint32_t w0[WL::NW], a[4];
                         lw.load(t0, w0);
                         lw.frag(w0, mult, mask0, mask1, a);
-                        mma16816(dh0, a, hv.x, hv.y);
-                        mma16816(dl0, a, lv.x, lv.y);
+                        mma16816_acc(ah0, a, hv.x, hv.y);
+                        mma16816_acc(al0, a, lv.x, lv.y);
                         lw.load(t1, w0);
                         lw.frag(w0, mult, mask0, mask1, a);
-                        mma16816(dh1, a, hv.x, hv.y);
-                        mma16816(dl1, a, lv.x, lv.y);
+                        mma16816_acc(ah1, a, hv.x, hv.y);
+                        mma16816_acc(al1, a, lv.x, lv.y);
                     }
                 }
                 __syncwarp();
             }
+            float dh0[4], dl0[4], dh1[4], dl1[4];
+            mma16816_fin(ah0, dh0);
+            mma16816_fin(al0, dl0);
+            mma16816_fin(ah1, dh1);
+            mma16816_fin(al1, dl1);
             const float s0 = __ldg(x.inv + (size_t) (inv_off0 + (uint32_t) b));
             const float s1 = __ldg(x.inv + (size_t) (inv_off1 + (uint32_t) b));
 #pragma unroll

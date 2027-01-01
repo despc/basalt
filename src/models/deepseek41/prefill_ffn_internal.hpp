@@ -333,9 +333,12 @@ private:
     const uint8_t* take_file(int tl, int e, std::string& err);
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};
+    core::FileReads::ReadState stq_states_[prefillp::kFileBanks * prefillp::kFileBatch] = {};
+    int primed_layer_ = -1;
     std::vector<const uint8_t*> primed_;
     bool acquire_bank(size_t bank, std::string& err);
-    const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
+    const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads,
+                                core::FileReads::ReadState* state = nullptr);
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

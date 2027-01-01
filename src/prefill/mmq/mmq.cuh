@@ -204,7 +204,7 @@ static constexpr __device__ int ggml_cuda_mmq_get_rows_per_warp(ggml_type type, 
 #endif
 #endif
 // In a mixed Volta + Blackwell build, sm_70 uses dp4a/hmma (V=0/1) and cc >= 80 uses native mma (V=2).
-#if BASALT_MMQ_DP4A && defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && !defined(BASALT_MIXED_CUDA)
+#if BASALT_MMQ_DP4A && defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && !defined(BASALT_MIXED_CUDA) && !defined(BASALT_PEER_VOLTA)
 #error "BASALT_MMQ_DP4A requires sm_70 or a mixed CUDA build"
 #endif
 #include "mmq_dp4a_sizes.cuh"

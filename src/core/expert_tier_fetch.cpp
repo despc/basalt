@@ -368,10 +368,26 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
-    core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
-    const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
-    const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
-    int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
+    // Under multi-peer split (e.g. Blackwell + Volta), pick the fast P2P peer for every layer so it offloads RAM misses
+    // over its own PCIe link + direct P2P output without adding fetch work to slower non-P2P peers.
+    core::PeerExperts* pc = nullptr;
+    int pc_idx = -1;
+    if (split_.on() && peers_.size() > 1) {
+        for (size_t c = 0; c < peers_.size(); ++c) {
+            if (peers_[c] && peers_[c]->p2p_output() && peers_[c]->scratch_free() > 0) {
+                pc = peers_[c].get();
+                pc_idx = (int) c;
+                break;
+            }
+        }
+    } else {
+        pc = peer_for(layer);
+        pc_idx = (size_t) layer < layer_card_.size() ? layer_card_[(size_t) layer] : -1;
+    }
+    const double link0 = (split_.on() && pc) ? 1.0 : ((size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0);
+    const double link1 = (split_.on() && pc) ? 1.0 : ((size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0);
+    const bool allow_far = pc != nullptr && (!spilling || (split_.on() && pc->p2p_output()));
+    int far = allow_far ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && vram_by_use()) {
@@ -449,6 +465,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             }
             lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes);
             if (!lk.peer[i]) continue;
+            lk.peer_card[i] = (int8_t) pc_idx;
+            if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
             --far;
             ++far_started;
         } else {
@@ -527,6 +545,51 @@ void ExpertTier::release_fetch(cudaStream_t main) {
     if (fetch_done_ev_[bank])
         fetch_scratch_released_[bank] = cudaEventRecord(fetch_done_ev_[bank], main) == cudaSuccess;
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
+}
+
+bool ExpertTier::can_stage_ssd_gpu(int layer) const {
+    return fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0 &&
+           cuda_pinned(layer) && !direct_vram_ssd_;
+}
+
+int ExpertTier::stage_landed_gpu(int layer, Lookup& lk, const bool* landed, int k, bool* staged_out,
+                                 cudaStream_t main, std::string& err) {
+    std::fill(staged_out, staged_out + k, false);
+    if (!can_stage_ssd_gpu(layer)) return 0;
+    const int bank = fetch_scratch_bank_;
+    uint64_t scratch_off = 0;
+    bool waited = false;
+    int count = 0;
+    for (int i = 0; i < k; ++i) {
+        if (!landed[i] || !lk.host[i]) continue;
+        const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
+        const uint64_t aligned = (e_bytes + 255ull) & ~uint64_t(255u);
+        if (scratch_off + aligned > fetch_scratch_bank_bytes_) continue;
+        if (!waited && fetch_scratch_released_[bank]) {
+            cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
+            fetch_scratch_released_[bank] = false;
+            waited = true;
+        }
+        uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
+        const cudaError_t ce = cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
+        if (ce != cudaSuccess) {
+            err = std::string("staging landed SSD expert: ") + cudaGetErrorString(ce);
+            return -1;
+        }
+        scratch_off += aligned;
+        lk.dev[i] = dst;
+        staged_out[i] = true;
+        ++count;
+    }
+    if (count == 0) return 0;
+    fetch_scratch_used_ = true;
+    const cudaError_t re = cudaEventRecord(fetch_ev_, fetch_stream_);
+    (void) cudaStreamQuery(fetch_stream_);
+    if (re != cudaSuccess || cudaStreamWaitEvent(main, fetch_ev_, 0) != cudaSuccess) {
+        err = "waiting for landed SSD expert copy";
+        return -1;
+    }
+    return count;
 }
 
 }  // namespace basalt::core

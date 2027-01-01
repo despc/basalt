@@ -11,20 +11,28 @@ bool PrefillFfnImpl::acquire_bank(size_t bank, std::string& err) {
     return false;
 }
 
-const uint8_t* PrefillFfnImpl::file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads) {
+const uint8_t* PrefillFfnImpl::file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads,
+                                            core::FileReads::ReadState* state) {
     const auto& range = m_.pack().experts_range;
     const auto& el = m_.pack().experts[(size_t) il];
     const auto span = prefillp::file_span(range.offset, range.bytes, range.offset + el.blob_offset(expert),
                                         el.blob_size(expert), platform::DirectFile::alignment());
     auto* dst = m_.prompt_host().ring + index * file_stride_;
-    reads.push_back({span.offset, span.bytes, dst});
+    reads.push_back({span.offset, span.bytes, dst, state});
     return dst + span.skip;
 }
 
 bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
-    if (!file_stride_ || rows < prefillp::kShortPrompt) return true;
+    if (!file_stride_ || rows < 64) return true;
+    if (primed_layer_ == il) return true;
+    if (stq_reads_.busy()) {
+        std::string ignored;
+        stq_reads_.wait(ignored);
+    }
+    primed_layer_ = -1;
     constexpr size_t batch = prefillp::kFileBatch;
     const int tl = il - tier_lo_;
+    if (tl < 0 || tl >= run_layers_) return true;
     std::vector<core::FileReads::Blob> reads;
     primed_.assign(g_.n_expert, nullptr);
     for (int r = 0; r < g_.n_expert && reads.size() < batch * (prefillp::kFileBanks - 2); ++r) {
@@ -32,10 +40,12 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
         const auto src = tier_->locate(tl, e);
         if (src.dev || src.pinned || src.peer) continue;
         if (reads.size() % batch == 0 && !acquire_bank(reads.size() / batch, err)) return false;
-        primed_[e] = file_request(il, e, reads.size(), reads);
+        const size_t idx = reads.size();
+        primed_[e] = file_request(il, e, idx, reads, &stq_states_[idx]);
     }
     if (reads.empty()) return true;
     if (!stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    primed_layer_ = il;
     stq_reads_.start(reads);
     return true;
 }
@@ -47,13 +57,15 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
     struct DrainReads {
         core::FileReads& io;
-        ~DrainReads() { if (io.busy()) { std::string ignored; io.wait(ignored); } }
+        bool armed = true;
+        ~DrainReads() { if (armed && io.busy()) { std::string ignored; io.wait(ignored); } }
     } drain{stq_reads_};
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int tl = il - tier_lo_;
     // --gpu-mode peer / split: a long chunk hands the second card its own experts and/or a priced share of RAM or
     // offloadable experts; under ~64 tokens the per-layer x-copy and return cost more than parallel products save
-    StqPeerPrefill* sp = T >= 64 ? stq_peer_for(tl) : nullptr;
+    const bool multi_peer = tier_ && tier_->peer_split().on() && stq_peers_.size() > 1 && T >= 64;
+    StqPeerPrefill* sp = (!multi_peer && T >= 64) ? stq_peer_for(tl) : nullptr;
     if (sp && T > sp->max_tokens()) sp = nullptr;
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
@@ -80,11 +92,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         core::ExpertTier::Source src{};
         const uint8_t* peer_blob = nullptr;
         const uint8_t* file_blob = nullptr;
+        int file_slot = -1;
         bool early = false;
         bool peer_on_main = false;
         bool from_ram = true;
     };
     std::vector<ActiveExp> res_small, other, peer_list, ram_list;
+    std::vector<std::vector<ActiveExp>> mpeer_lists(multi_peer ? stq_peers_.size() : 0);
     double main_bytes = 0;
     for (int e = 0; e < NE; ++e) {
         if (by[(size_t) e].empty()) continue;
@@ -99,6 +113,24 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             return false;
         }
         if (tier_) ae.src = tier_->locate(tl, e);
+        if (multi_peer) {
+            if (ae.src.peer && ae.src.peer_card >= 0 && (size_t) ae.src.peer_card < stq_peers_.size() &&
+                stq_peers_[(size_t) ae.src.peer_card] && T <= stq_peers_[(size_t) ae.src.peer_card]->max_tokens()) {
+                mpeer_lists[(size_t) ae.src.peer_card].push_back(ae);
+                continue;
+            }
+            if (!ae.src.dev && ae.src.pinned && ae.ne > kStqFusedRows && stq_peers_[0] &&
+                T <= stq_peers_[0]->max_tokens()) {
+                mpeer_lists[0].push_back(ae);
+                continue;
+            }
+            if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows) {
+                res_small.push_back(ae);
+                continue;
+            }
+            other.push_back(ae);
+            continue;
+        }
         if (sp) {
             if (ae.src.peer) {   // the second card's own experts
                 peer_list.push_back(ae);
@@ -222,8 +254,53 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.insert(other.end(), ram_list.begin(), ram_list.end());
         }
     }
+    // Secondary idle peer GPU (e.g. RTX 5070 Ti on layers 4-39) offloads RAM experts from main GPU
+    // so main GPU focuses on SSD streaming while 3 GPUs compute the layer concurrently.
+    StqPeerPrefill* sp2 = nullptr;
+    if (sp && stq_peers_.size() > 1) {
+        for (size_t c = 0; c < stq_peers_.size(); ++c) {
+            StqPeerPrefill* cand = stq_peers_[c].get();
+            if (cand && cand != sp && T <= cand->max_tokens()) {
+                sp2 = cand;
+                break;
+            }
+        }
+    }
+    std::vector<ActiveExp> peer2_list;
+    int64_t peer2_pos = 0;
+    if (sp2 && !other.empty()) {
+        std::vector<ActiveExp> ram_big, keep_other;
+        keep_other.reserve(other.size());
+        for (ActiveExp& ae : other) {
+            if (!ae.src.dev && ae.src.pinned && ae.ne > kStqFusedRows)
+                ram_big.push_back(std::move(ae));
+            else
+                keep_other.push_back(std::move(ae));
+        }
+        if (!ram_big.empty()) {
+            // Sort by rows ascending so main keeps small-row/cheap experts if split, or peer2 takes all if fast card 0.
+            std::sort(ram_big.begin(), ram_big.end(),
+                      [](const ActiveExp& a, const ActiveExp& b) { return a.ne > b.ne; });
+            const bool sp2_is_fast = (!stq_peers_.empty() && sp2 == stq_peers_[0].get());
+            const size_t take2 = sp2_is_fast ? ram_big.size() : (ram_big.size() / 2);
+            peer2_list.insert(peer2_list.end(), ram_big.begin(), ram_big.begin() + (ptrdiff_t) take2);
+            keep_other.insert(keep_other.end(), ram_big.begin() + (ptrdiff_t) take2, ram_big.end());
+        }
+        other.swap(keep_other);
+    }
     assign_rows(res_small);
     assign_rows(other);
+    std::vector<int64_t> mpeer_pos(mpeer_lists.size(), 0);
+    if (multi_peer) {
+        for (size_t c = 0; c < mpeer_lists.size(); ++c) {
+            mpeer_pos[c] = tok_n;
+            assign_rows(mpeer_lists[c]);
+        }
+    }
+    if (sp2 && !peer2_list.empty()) {
+        peer2_pos = tok_n;
+        assign_rows(peer2_list);
+    }
     int64_t peer_rows = 0;
     for (const ActiveExp& ae : peer_list) peer_rows += ae.ne;
     const bool reduce_out = (use_reduce && !peer_list.empty() && peer_rows > T);
@@ -251,11 +328,14 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     std::vector<ActiveExp*> disk;
     size_t early = 0, reserved = 0;
     if (file_stride_) {
-        auto split = std::stable_partition(other.begin(), other.end(), [](const ActiveExp& a) { return a.src.dev || a.src.pinned; });
+        auto split = std::stable_partition(other.begin(), other.end(),
+                                           [](const ActiveExp& a) { return a.src.dev || a.src.pinned || a.src.peer; });
+        const bool primed_ok = (primed_layer_ == il);
+        primed_layer_ = -1;
         if (stq_reads_.busy()) {
             // Retry on demand if a speculative read failed: it may not be needed.
             std::string ignored;
-            if (stq_reads_.wait(ignored)) {
+            if (stq_reads_.wait(ignored) && primed_ok) {
                 for (auto it = split; it != other.end(); ++it) {
                     it->file_blob = primed_[it->e];
                     it->early = it->file_blob != nullptr;
@@ -279,7 +359,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             }
             other.swap(ordered);
         }
-        for (auto& a : other) if (!a.src.dev && !a.src.pinned && !a.early) disk.push_back(&a);
+        for (auto& a : other) if (!a.src.dev && !a.src.pinned && !a.src.peer && !a.early) disk.push_back(&a);
         if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
             return false;
     }
@@ -306,7 +386,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         reads.clear();
         for (size_t j = 0; j < count; ++j) {
             auto& a = *disk[issued++];
-            a.file_blob = file_request(il, a.e, bank * batch + j, reads);
+            const size_t slot_idx = bank * batch + j;
+            a.file_slot = (int) slot_idx;
+            a.file_blob = file_request(il, a.e, slot_idx, reads, &stq_states_[slot_idx]);
         }
         stq_reads_.start(reads);
         return true;
@@ -322,7 +404,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const float limit = g_.clamp_exp[(size_t) il];
     auto* const x_f16 = (uint16_t*) xq1_;
     auto* const h_f16 = (uint16_t*) xq2_;
-    if (x_f16_ && !x_pre_staged && (!other.empty() || !peer_list.empty()))
+    bool any_mpeer = false;
+    for (const auto& ml : mpeer_lists) any_mpeer = any_mpeer || !ml.empty();
+    if (x_f16_ && !x_pre_staged && (!other.empty() || !peer_list.empty() || !peer2_list.empty() || any_mpeer))
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) n, st);
 
     // The second card starts on its experts before the main card's phases queue, so its copies and products run
@@ -357,6 +441,58 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         pj.sp = sp;
         pj.stream = st;
         pj.armed = true;
+    }
+    StqPeerGuard pj2;
+    if (sp2 && !peer2_list.empty()) {
+        std::vector<StqPeerPrefill::Expert> peer2_ex;
+        peer2_ex.reserve(peer2_list.size());
+        for (const ActiveExp& ae : peer2_list) {
+            StqPeerPrefill::Expert pe;
+            pe.blob = ae.src.pinned;
+            pe.on_peer = false;
+            pe.L = ae.L;
+            pe.ebytes = ae.ebytes;
+            pe.tok = tok_h + ae.pos;
+            pe.n = (int) ae.ne;
+            pe.out_off = ae.pos - peer2_pos;
+            peer2_ex.push_back(pe);
+        }
+        if (!sp2->run(x, T, limit, peer2_ex, rows_ + (size_t) peer2_pos * (size_t) n, st, err, x_f16_,
+                      nullptr, 0, x_pre_staged ? (void*) x_f16_ev_ : nullptr))
+            return false;
+        pj2.sp = sp2;
+        pj2.stream = st;
+        pj2.armed = true;
+    }
+    std::vector<StqPeerGuard> mpjs(mpeer_lists.size());
+    if (multi_peer) {
+        for (size_t c = 0; c < mpeer_lists.size(); ++c) {
+            if (mpeer_lists[c].empty()) continue;
+            std::vector<StqPeerPrefill::Expert> pex;
+            pex.reserve(mpeer_lists[c].size());
+            for (const ActiveExp& ae : mpeer_lists[c]) {
+                StqPeerPrefill::Expert pe;
+                if (ae.src.peer) {
+                    pe.blob = ae.src.peer;
+                    pe.on_peer = true;
+                } else {
+                    pe.blob = ae.src.pinned;
+                    pe.on_peer = false;
+                }
+                pe.L = ae.L;
+                pe.ebytes = ae.ebytes;
+                pe.tok = tok_h + ae.pos;
+                pe.n = (int) ae.ne;
+                pe.out_off = ae.pos - mpeer_pos[c];
+                pex.push_back(pe);
+            }
+            if (!stq_peers_[c]->run(x, T, limit, pex, rows_ + (size_t) mpeer_pos[c] * (size_t) n, st, err, x_f16_,
+                                    nullptr, 0, x_pre_staged ? (void*) x_f16_ev_ : nullptr))
+                return false;
+            mpjs[c].sp = stq_peers_[c].get();
+            mpjs[c].stream = st;
+            mpjs[c].armed = true;
+        }
     }
 
     // Phase 1: batch all VRAM-resident small experts (ne <= kStqFusedRows) into chunked exl3_expert_grouped_v8
@@ -475,11 +611,18 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             cudaStreamWaitEvent(copy_, B.done, 0);
             if (src.pinned) {
                 cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
-            } else if (src.peer && tier_ && tier_->peer_for(tl)) {
+            } else if (src.peer && tier_) {
+                const int peer_dev = (src.peer_card >= 0 && (size_t) src.peer_card < tier_->peers().size())
+                                         ? tier_->peers()[(size_t) src.peer_card]->device()
+                                         : (tier_->peer_for(tl) ? tier_->peer_for(tl)->device() : -1);
+                if (peer_dev < 0) {
+                    err = "deepseek41: peer card missing for STQ expert blob";
+                    return false;
+                }
                 int main_dev = 0;
                 cudaGetDevice(&main_dev);
                 const cudaError_t pe =
-                    cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
+                    cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, peer_dev, (size_t) ebytes, copy_);
                 if (pe != cudaSuccess) {
                     err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
                     return false;
@@ -488,7 +631,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 if (!ae.early && consumed == ready) {
                     if (!stq_reads_.wait(err)) return false;
                     ready = issued;
-                    if (!issue()) return false;
+                    if (issued < disk.size()) {
+                        if (!issue()) return false;
+                    } else if (il + 1 < tier_lo_ + run_layers_ && T >= 64) {
+                        // All disk experts for this layer are in RAM: overlap next layer's read-ahead
+                        // with this layer's last batch, peer join, weighted_sum, and next attention.
+                        if (!prime_files(il + 1, T, err)) return false;
+                    }
                 }
                 auto* destination = !retained.empty() && retained[e] ? retained[e] : B.blobs;
                 cudaError_t rc = cudaMemcpyAsync(destination, ae.file_blob, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
@@ -564,10 +713,25 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         cudaEventRecord(dq_free_[d], st);
     }
+    // If this layer had no streaming disk misses (e.g. all were early-primed), still overlap next layer's SSD reads
+    // with peer join, weighted_sum_tokens, shared FFN, and next layer's attention.
+    if (file_stride_ && disk.empty() && il + 1 < tier_lo_ + run_layers_ && T >= 64 && primed_layer_ != il + 1) {
+        if (!prime_files(il + 1, T, err)) return false;
+    }
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
         if (!sp->join(st, err)) return false;
         pj.disarm();
+    }
+    if (pj2.armed) {
+        if (!sp2->join(st, err)) return false;
+        pj2.disarm();
+    }
+    for (size_t c = 0; c < mpjs.size(); ++c) {
+        if (mpjs[c].armed) {
+            if (!stq_peers_[c]->join(st, err)) return false;
+            mpjs[c].disarm();
+        }
     }
     if (fill.tier) {
         const bool ok = tier_->finish_retained(copy_, true);
@@ -580,6 +744,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         cudaStreamSynchronize(dq_st_);
     }
     weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev);
+    drain.armed = false;
     return true;
 }
 

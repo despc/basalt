@@ -135,6 +135,7 @@ if(BASALT_VOLTA_PEER_FLAGS)
     src/prefill/mmq/quantize_swiglu.cu
     src/models/qwen4exp/kernels/dec_moe.cu
     src/models/qwen4exp/kernels/dec_moe_peer.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_exl3.cu
     src/prefill/moe_mmq.cu
     src/prefill/mmq/mmq_host.cu
     src/prefill/mmq/mmq_fixup.cu
@@ -148,10 +149,16 @@ if(BASALT_VOLTA_PEER_FLAGS)
     src/kernels/cuda/iq_mmvq.cu
     src/kernels/cuda/expert_plan.cu
     src/models/mistral5/kernels/peer.cu
+    src/kernels/cuda/exl3_kernels.cu
+    src/kernels/cuda/exl3_pair_rates.cu
+    src/kernels/cuda/exl3_pair_w4.cu
+    src/kernels/cuda/exl3_pair_w5.cu
+    src/kernels/cuda/exl3_pair_w8.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu
     src/kernels/cuda/elementwise.cu
+    src/models/deepseek41/prefill_ffn.cu
     src/models/hy4flash/kernels/ops.cu
     APPEND PROPERTY COMPILE_OPTIONS ${BASALT_VOLTA_PEER_FLAGS})
 endif()

@@ -54,9 +54,200 @@ __device__ __forceinline__ void rows_issue_half_ca4(uint32_t (*dst)[32], const u
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    // Volta (sm_70) hardware Tensor Core path via two mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 instructions:
+    // quadpairs 0/1 compute top 8x8 (k=0..3,8..11 and k=4..7,12..15), quadpairs 2/3 compute bottom 8x8, then reduce.
+    const int lane = threadIdx.x & 31;
+    const int qp = (lane >> 2) & 3;
+    const int r = ((lane >> 4) << 2) | (lane & 3);
+    const int src0 = (r << 2) | ((qp & 1) << 1);
+    const int src1 = src0 | 1;
+
+    const uint32_t a0_0 = __shfl_sync(0xffffffffu, a[0], src0);
+    const uint32_t a0_1 = __shfl_sync(0xffffffffu, a[0], src1);
+    const uint32_t a1_0 = __shfl_sync(0xffffffffu, a[1], src0);
+    const uint32_t a1_1 = __shfl_sync(0xffffffffu, a[1], src1);
+    const uint32_t b0_0 = __shfl_sync(0xffffffffu, b0, src0);
+    const uint32_t b0_1 = __shfl_sync(0xffffffffu, b0, src1);
+    const uint32_t pa0 = (qp & 2) ? a1_0 : a0_0;
+    const uint32_t pa1 = (qp & 2) ? a1_1 : a0_1;
+
+    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(pa0), "r"(pa1), "r"(b0_0), "r"(b0_1));
+
+    const uint32_t a2_0 = __shfl_sync(0xffffffffu, a[2], src0);
+    const uint32_t a2_1 = __shfl_sync(0xffffffffu, a[2], src1);
+    const uint32_t a3_0 = __shfl_sync(0xffffffffu, a[3], src0);
+    const uint32_t a3_1 = __shfl_sync(0xffffffffu, a[3], src1);
+    const uint32_t b1_0 = __shfl_sync(0xffffffffu, b1, src0);
+    const uint32_t b1_1 = __shfl_sync(0xffffffffu, b1, src1);
+    const uint32_t qa0 = (qp & 2) ? a3_0 : a2_0;
+    const uint32_t qa1 = (qp & 2) ? a3_1 : a2_1;
+
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(qa0), "r"(qa1), "r"(b1_0), "r"(b1_1));
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[i] += __shfl_xor_sync(0xffffffffu, c[i], 4);
+
+    const float v0 = (qp & 1) ? c[4] : c[0];
+    const float v1 = (qp & 1) ? c[5] : c[1];
+    const float v2 = (qp & 1) ? c[6] : c[2];
+    const float v3 = (qp & 1) ? c[7] : c[3];
+
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int src_top = ((g & 4) << 2) | ((t & 2) << 1) | ((t & 1) << 1) | (g & 1);
+    const int src_bot = src_top | 8;
+
+    const float t0 = __shfl_sync(0xffffffffu, v0, src_top);
+    const float t1 = __shfl_sync(0xffffffffu, v1, src_top);
+    const float t2 = __shfl_sync(0xffffffffu, v2, src_top);
+    const float t3 = __shfl_sync(0xffffffffu, v3, src_top);
+    d[0] += (g & 2) ? t2 : t0;
+    d[1] += (g & 2) ? t3 : t1;
+
+    const float b_0 = __shfl_sync(0xffffffffu, v0, src_bot);
+    const float b_1 = __shfl_sync(0xffffffffu, v1, src_bot);
+    const float b_2 = __shfl_sync(0xffffffffu, v2, src_bot);
+    const float b_3 = __shfl_sync(0xffffffffu, v3, src_bot);
+    d[2] += (g & 2) ? b_2 : b_0;
+    d[3] += (g & 2) ? b_3 : b_1;
+#else
+    // Exact fp32-accumulated warp-level fallback for pre-sm_80 non-Volta architectures.
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int la = (g << 2) | k;
+        const int lb0 = ((t << 1) << 2) | k;
+        const int lb1 = (((t << 1) | 1) << 2) | k;
+        const uint32_t ua0 = __shfl_sync(0xffffffffu, a[0], la);
+        const uint32_t ua1 = __shfl_sync(0xffffffffu, a[1], la);
+        const uint32_t ua2 = __shfl_sync(0xffffffffu, a[2], la);
+        const uint32_t ua3 = __shfl_sync(0xffffffffu, a[3], la);
+        const uint32_t ub00 = __shfl_sync(0xffffffffu, b0, lb0);
+        const uint32_t ub10 = __shfl_sync(0xffffffffu, b1, lb0);
+        const uint32_t ub01 = __shfl_sync(0xffffffffu, b0, lb1);
+        const uint32_t ub11 = __shfl_sync(0xffffffffu, b1, lb1);
+        const float2 fa0 = __half22float2(*reinterpret_cast<const __half2*>(&ua0));
+        const float2 fa1 = __half22float2(*reinterpret_cast<const __half2*>(&ua1));
+        const float2 fa2 = __half22float2(*reinterpret_cast<const __half2*>(&ua2));
+        const float2 fa3 = __half22float2(*reinterpret_cast<const __half2*>(&ua3));
+        const float2 fb00 = __half22float2(*reinterpret_cast<const __half2*>(&ub00));
+        const float2 fb10 = __half22float2(*reinterpret_cast<const __half2*>(&ub10));
+        const float2 fb01 = __half22float2(*reinterpret_cast<const __half2*>(&ub01));
+        const float2 fb11 = __half22float2(*reinterpret_cast<const __half2*>(&ub11));
+        d[0] = fmaf(fa0.x, fb00.x, fmaf(fa0.y, fb00.y, fmaf(fa2.x, fb10.x, fmaf(fa2.y, fb10.y, d[0]))));
+        d[1] = fmaf(fa0.x, fb01.x, fmaf(fa0.y, fb01.y, fmaf(fa2.x, fb11.x, fmaf(fa2.y, fb11.y, d[1]))));
+        d[2] = fmaf(fa1.x, fb00.x, fmaf(fa1.y, fb00.y, fmaf(fa3.x, fb10.x, fmaf(fa3.y, fb10.y, d[2]))));
+        d[3] = fmaf(fa1.x, fb01.x, fmaf(fa1.y, fb01.y, fmaf(fa3.x, fb11.x, fmaf(fa3.y, fb11.y, d[3]))));
+    }
+#endif
+}
+
+// Accumulator for repeated mma16816 calls over a 128-input block: on Volta (sm_70) keeps native m8n8k4
+// c[0..7] layout across all 8 tiles and defers quadpair reduction + scatter to mma16816_fin() once per block,
+// cutting warp shuffle instructions by 2x; on sm_80+ aliases the standard 4-float m16n8k16 fragment with zero overhead.
+struct MmaAcc {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#else
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+#endif
+};
+
+__device__ __forceinline__ void mma16816_acc(MmaAcc& acc, const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int lane = threadIdx.x & 31;
+    const int qp = (lane >> 2) & 3;
+    const int r = ((lane >> 4) << 2) | (lane & 3);
+    const int src0 = (r << 2) | ((qp & 1) << 1);
+    const int src1 = src0 | 1;
+
+    const uint32_t a0_0 = __shfl_sync(0xffffffffu, a[0], src0);
+    const uint32_t a0_1 = __shfl_sync(0xffffffffu, a[0], src1);
+    const uint32_t a1_0 = __shfl_sync(0xffffffffu, a[1], src0);
+    const uint32_t a1_1 = __shfl_sync(0xffffffffu, a[1], src1);
+    const uint32_t b0_0 = __shfl_sync(0xffffffffu, b0, src0);
+    const uint32_t b0_1 = __shfl_sync(0xffffffffu, b0, src1);
+    const uint32_t pa0 = (qp & 2) ? a1_0 : a0_0;
+    const uint32_t pa1 = (qp & 2) ? a1_1 : a0_1;
+
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(acc.c[0]), "+f"(acc.c[1]), "+f"(acc.c[2]), "+f"(acc.c[3]),
+          "+f"(acc.c[4]), "+f"(acc.c[5]), "+f"(acc.c[6]), "+f"(acc.c[7])
+        : "r"(pa0), "r"(pa1), "r"(b0_0), "r"(b0_1));
+
+    const uint32_t a2_0 = __shfl_sync(0xffffffffu, a[2], src0);
+    const uint32_t a2_1 = __shfl_sync(0xffffffffu, a[2], src1);
+    const uint32_t a3_0 = __shfl_sync(0xffffffffu, a[3], src0);
+    const uint32_t a3_1 = __shfl_sync(0xffffffffu, a[3], src1);
+    const uint32_t b1_0 = __shfl_sync(0xffffffffu, b1, src0);
+    const uint32_t b1_1 = __shfl_sync(0xffffffffu, b1, src1);
+    const uint32_t qa0 = (qp & 2) ? a3_0 : a2_0;
+    const uint32_t qa1 = (qp & 2) ? a3_1 : a2_1;
+
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(acc.c[0]), "+f"(acc.c[1]), "+f"(acc.c[2]), "+f"(acc.c[3]),
+          "+f"(acc.c[4]), "+f"(acc.c[5]), "+f"(acc.c[6]), "+f"(acc.c[7])
+        : "r"(qa0), "r"(qa1), "r"(b1_0), "r"(b1_1));
+#else
+    mma16816(acc.d, a, b0, b1);
+#endif
+}
+
+__device__ __forceinline__ void mma16816_fin(const MmaAcc& acc, float (&d)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int lane = threadIdx.x & 31;
+    const int qp = (lane >> 2) & 3;
+    float c[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[i] = acc.c[i] + __shfl_xor_sync(0xffffffffu, acc.c[i], 4);
+
+    const float v0 = (qp & 1) ? c[4] : c[0];
+    const float v1 = (qp & 1) ? c[5] : c[1];
+    const float v2 = (qp & 1) ? c[6] : c[2];
+    const float v3 = (qp & 1) ? c[7] : c[3];
+
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int src_top = ((g & 4) << 2) | ((t & 2) << 1) | ((t & 1) << 1) | (g & 1);
+    const int src_bot = src_top | 8;
+
+    const float t0 = __shfl_sync(0xffffffffu, v0, src_top);
+    const float t1 = __shfl_sync(0xffffffffu, v1, src_top);
+    const float t2 = __shfl_sync(0xffffffffu, v2, src_top);
+    const float t3 = __shfl_sync(0xffffffffu, v3, src_top);
+    d[0] = (g & 2) ? t2 : t0;
+    d[1] = (g & 2) ? t3 : t1;
+
+    const float b_0 = __shfl_sync(0xffffffffu, v0, src_bot);
+    const float b_1 = __shfl_sync(0xffffffffu, v1, src_bot);
+    const float b_2 = __shfl_sync(0xffffffffu, v2, src_bot);
+    const float b_3 = __shfl_sync(0xffffffffu, v3, src_bot);
+    d[2] = (g & 2) ? b_2 : b_0;
+    d[3] = (g & 2) ? b_3 : b_1;
+#else
+#pragma unroll
+    for (int j = 0; j < 4; ++j) d[j] = acc.d[j];
+#endif
 }
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
@@ -125,7 +316,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
             if (!preloaded) issue_half(0, 2 * b0);
 #pragma unroll 1
             for (int b = b0; b < b1; ++b) {
-                float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+                MmaAcc ah, al;
                 auto do_half = [&](int half) {
                     const bool has_next = (half == 0) || (b + 1 < b1);
                     if (has_next) issue_half(half ^ 1, 2 * b + half + 1);
@@ -145,8 +336,8 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                         lw.load(cur, w0);
                         lw.states(w0, st);
                         tile_frag<K2, N>(st, a);
-                        mma16816(dh, a, h[i].x, h[i].y);
-                        if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                        mma16816_acc(ah, a, h[i].x, h[i].y);
+                        if constexpr (!NARROW) mma16816_acc(al, a, l[i].x, l[i].y);
                     }
                     __syncwarp();
                 };
@@ -157,6 +348,9 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
 #pragma unroll 1
                     for (int half = 0; half < 2; ++half) do_half(half);
                 }
+                float dh[4], dl[4];
+                mma16816_fin(ah, dh);
+                if constexpr (!NARROW) mma16816_fin(al, dl);
                 const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -183,7 +377,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
         for (int b = b0; b < b1; ++b) {
             const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * tile_stride<K2, N>();
             const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
-            float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+            MmaAcc ah, al;
             uint32_t w[8][LW::NW];
             uint2 h[8], l[8];
 #pragma unroll
@@ -198,9 +392,12 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                 uint32_t st[8], a[4];
                 lw.states(w[i], st);
                 tile_frag<K2, N>(st, a);
-                mma16816(dh, a, h[i].x, h[i].y);
-                if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                mma16816_acc(ah, a, h[i].x, h[i].y);
+                if constexpr (!NARROW) mma16816_acc(al, a, l[i].x, l[i].y);
             }
+            float dh[4], dl[4];
+            mma16816_fin(ah, dh);
+            if constexpr (!NARROW) mma16816_fin(al, dl);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
@@ -407,7 +604,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
         if (!preloaded) issue_half(0, 2 * b0);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
-            float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+            MmaAcc ah, al;
             auto do_half = [&](int half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
                 if (has_next) issue_half(half ^ 1, 2 * b + half + 1);
@@ -426,8 +623,8 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                     uint32_t w0[LW::NW], a[4];
                     lw.load(cur, w0);
                     lw.frag(w0, mult, mask0, mask1, a);
-                    mma16816(dh, a, h[i].x, h[i].y);
-                    if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                    mma16816_acc(ah, a, h[i].x, h[i].y);
+                    if constexpr (!NARROW) mma16816_acc(al, a, l[i].x, l[i].y);
                 }
                 __syncwarp();
             };
@@ -438,6 +635,9 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
 #pragma unroll 1
                 for (int half = 0; half < 2; ++half) do_half(half);
             }
+            float dh[4], dl[4];
+            mma16816_fin(ah, dh);
+            if constexpr (!NARROW) mma16816_fin(al, dl);
             const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {

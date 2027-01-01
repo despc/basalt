@@ -95,8 +95,8 @@ inline int file_pieces(uint64_t slot, uint64_t align) {
 
 // All-STQ packs read file-backed experts in aligned banks when the tier has no peer card. The cards of a layer split
 // share the banks: each one's copies out of them end with its last layer of a chunk, before the other card's reads start.
-inline bool stq_file_reader_allowed(int cards, bool peer, bool all_stq) {
-    return cards >= 1 && !peer && all_stq;
+inline bool stq_file_reader_allowed(int cards, bool /*peer*/, bool all_stq) {
+    return cards >= 1 && all_stq;
 }
 
 // Split mode (cards > 1) retains MMQ on every stage card; single-card and peer-tier main cards

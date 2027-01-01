@@ -68,6 +68,7 @@ public:
         int k = 0;
         const uint8_t* dev[kMaxK] = {};    ///< device blob of an expert the VRAM tier holds, else null
         const uint8_t* peer[kMaxK] = {};   ///< device blob of an expert the second card holds or fetched, else null
+        int8_t peer_card[kMaxK] = {};      ///< index into peers() holding peer[i], or -1
         const uint8_t* host[kMaxK] = {};   ///< host blob of the others (and of those the second card fetched)
         int experts[kMaxK] = {};
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
@@ -216,6 +217,14 @@ public:
     /// Run the reading experts on the CPU as each blob lands. `start`/`tok`/`row` are null for single-token decode.
     bool run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
                          float* rows, std::string& err);
+    /// Whether landed SSD-miss blobs in pinned RAM can be staged to the main GPU's non-evicting fetch_scratch.
+    bool can_stage_ssd_gpu(int layer) const;
+    /// Stages as many `landed` experts as fit into the current fetch_scratch bank, records fetch_ev_ and orders `main`
+    /// behind it. Sets lk.dev[i] and staged_out[i]=true for each staged expert; returns count staged (-1 on error).
+    int stage_landed_gpu(int layer, Lookup& lk, const bool* landed, int k, bool* staged_out, cudaStream_t main,
+                         std::string& err);
+    /// Speculatively prefetches up to 2 SSD-only experts for `next_layer` into RAM slots in the background.
+    void prefetch_next_ssd(int next_layer, const int32_t* ids, int n);
     /// Run off-card experts on the pool, writing n_embd floats per expert. Keep lk and rows until finish_cpu.
     /// Start the reading subset only after finish_cpu and await_reads.
     void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false);
@@ -254,6 +263,7 @@ public:
     struct Source {
         const uint8_t* dev = nullptr;
         const uint8_t* peer = nullptr;
+        int8_t peer_card = -1;
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
@@ -751,6 +761,17 @@ private:
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
+    // Speculative L+1 SSD prefetch reader (separate FileReads so it overlaps current layer's reads/compute).
+    static constexpr int kMaxAhead = 2;
+    core::FileReads ahead_reads_;
+    int ahead_layer_ = -1;
+    int ahead_count_ = 0;
+    int ahead_experts_[kMaxAhead] = {};
+    int32_t ahead_slots_[kMaxAhead] = {};
+    FileReads::ReadState ahead_states_[kMaxAhead] = {};
+    std::vector<core::FileReads::Blob> ahead_blobs_;
+    void reap_ahead(bool wait);
+    void collect_ahead(int layer, const int32_t* ids, int k);
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     bool visit_reads_ = false;              ///< visit, not lookup, reads the file experts
     uint64_t visits_ = 0;                   ///< the visits so far, visited_'s clock (stamp_ follows a window later)

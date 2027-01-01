@@ -195,6 +195,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
+    collect_ahead(layer, ids, k);
     if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
     if (direct_vram_ssd_ || visit_reads_) std::fill(lk.reading, lk.reading + k, false);
     int n_main_hits = 0, n_peer_hits = 0;
@@ -219,16 +220,32 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
+        lk.peer_card[i] = -1;
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
             ++hits_;
             ++n_main_hits;
-        } else if (!peers_.empty() && (lk.peer[i] = peer_blob(layer, e))) {
+        } else if (!peers_.empty()) {
+            const int pc = home_card(layer, e);
+            if (pc >= 0) {
+                lk.peer[i] = peers_[(size_t) pc]->slot_ptr(layer, e);
+                lk.peer_card[i] = (int8_t) pc;
+                lk.dev[i] = nullptr;
+                lk.host[i] = nullptr;
+                ++peer_hits_;
+                ++n_peer_hits;
+                continue;
+            }
             lk.dev[i] = nullptr;
-            lk.host[i] = nullptr;
-            ++peer_hits_;
-            ++n_peer_hits;
+            lk.host[i] = blob_of(layer, e);
+            lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
+                                            : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
+            const bool file = visit_reads_ ? std::exchange(from_file_[idx], (uint8_t) 0) != 0
+                                           : core::policy::file_lookup(pinned(layer, e), lk.reading[i]);
+            ++(file ? file_hits_ : ram_hits_);
+            last_miss_[idx] = token_ + 1;
+            ++cpu_;
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
@@ -285,7 +302,13 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
         if (kept >= 0) r.dev = ext_.device_slot(kept);
         return r;
     }
-    if (!peers_.empty()) r.peer = peer_blob(layer, e);
+    if (!peers_.empty()) {
+        const int pc = home_card(layer, e);
+        if (pc >= 0) {
+            r.peer = peers_[(size_t) pc]->slot_ptr(layer, e);
+            r.peer_card = (int8_t) pc;
+        }
+    }
     if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
     return r;
 }
@@ -609,6 +632,114 @@ bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, co
         finish_cpu();
     }
     return n == 0;
+}
+
+void ExpertTier::reap_ahead(bool wait) {
+    if (!ahead_reads_.busy()) return;
+    if (!wait) {
+        for (int i = 0; i < ahead_count_; ++i)
+            if (ahead_states_[i].load(std::memory_order_acquire) == FileReads::State::Pending) return;
+    }
+    std::string ignored;
+    const bool ok = ahead_reads_.wait(ignored);
+    const int layer = ahead_layer_;
+    const int cnt = ahead_count_;
+    ahead_layer_ = -1;
+    ahead_count_ = 0;
+    if (layer < 0 || layer >= n_layers_) return;
+    const size_t base = (size_t) layer * n_expert_;
+    for (int i = 0; i < cnt; ++i) {
+        const int e = ahead_experts_[i];
+        const int32_t slot = ahead_slots_[i];
+        const bool landed = ok && ahead_states_[i].load(std::memory_order_acquire) == FileReads::State::Ready;
+        if (landed && e >= 0 && e < n_expert_ && ram_idx_[base + e] < 0) {
+            ram_idx_[base + e] = slot;
+        } else {
+            if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+            vacant_ram_[(size_t) layer].push_back(slot);
+        }
+    }
+}
+
+void ExpertTier::collect_ahead(int layer, const int32_t* ids, int k) {
+    if (!ahead_reads_.busy()) return;
+    bool hit = false;
+    if (ahead_layer_ == layer) {
+        for (int j = 0; j < ahead_count_ && !hit; ++j)
+            for (int i = 0; i < k; ++i)
+                if (ids[i] == ahead_experts_[j]) { hit = true; break; }
+    }
+    reap_ahead(hit);
+}
+
+void ExpertTier::prefetch_next_ssd(int next_layer, const int32_t* ids, int n) {
+    if (!reads_.is_open() || direct_vram_ssd_ || shared_held_ || tier_failed_ ||
+        next_layer < 0 || next_layer >= n_layers_ || n <= 0)
+        return;
+    reap_ahead(false);
+    if (ahead_reads_.busy()) return;
+    if (!ahead_reads_.is_open()) {
+        std::string ignored;
+        if (!ahead_reads_.open(s_.path, s_.fd, ignored)) return;
+    }
+    const size_t base = (size_t) next_layer * n_expert_;
+    const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
+    const uint16_t* looks = ram_looks(base);
+    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+    const auto class_place = [&](int e) -> int32_t {
+        const uint64_t need = blob_bytes_at(next_layer, e);
+        const auto cap_of = [&](int32_t s) { return place_cap(next_layer, s); };
+        const auto take = [&](std::vector<int32_t>& places) -> int32_t {
+            const size_t i = core::policy::pick_tightest_place(places, need, cap_of);
+            if (i == places.size()) return -1;
+            const int32_t s = places[i];
+            places.erase(places.begin() + (ptrdiff_t) i);
+            return s;
+        };
+        std::vector<int32_t>& free = free_places_[(size_t) next_layer];
+        int32_t s = (size_t) next_layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) next_layer]) : -1;
+        if (s < 0 && free.size() > 1) s = take(free);
+        if (s >= 0) return s;
+        const int v = looks
+            ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, n,
+                                                       tick_, recent_span, need, cap_of)
+            : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, n, need, cap_of);
+        return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
+    };
+    ahead_blobs_.clear();
+    ahead_count_ = 0;
+    for (int i = 0; i < n && ahead_count_ < kMaxAhead; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(next_layer, e) ||
+            (!peers_.empty() && peer_blob(next_layer, e)))
+            continue;
+        bool dup = false;
+        for (int j = 0; j < ahead_count_; ++j) if (ahead_experts_[j] == e) { dup = true; break; }
+        if (dup) continue;
+        int32_t slot = -1;
+        if (tiered_ram(next_layer)) {
+            slot = class_place(e);
+            if (slot < 0) continue;
+        } else if (!vacant_ram_.empty() && !vacant_ram_[(size_t) next_layer].empty()) {
+            slot = vacant_ram_[(size_t) next_layer].back();
+            vacant_ram_[(size_t) next_layer].pop_back();
+        } else {
+            const int v = looks
+                ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, n, tick_, recent_span)
+                : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, n);
+            if (v < 0) continue;
+            slot = ram_idx_[base + v];
+            ram_idx_[base + v] = -1;
+        }
+        const int idx = ahead_count_++;
+        ahead_experts_[idx] = e;
+        ahead_slots_[idx] = slot;
+        ahead_blobs_.push_back({blob_off_at(next_layer, e), blob_bytes_at(next_layer, e),
+                                place_ptr(next_layer, slot), &ahead_states_[idx]});
+    }
+    if (ahead_count_ == 0) return;
+    ahead_layer_ = next_layer;
+    ahead_reads_.start(ahead_blobs_);
 }
 
 }  // namespace basalt::core

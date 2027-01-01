@@ -120,9 +120,7 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
     // Split homes: card c's share of a layer is its block's bytes of the deal over one slot in every layer, so no card
     // holds more than the block deal gave it. The blocks stay as each layer's prompt-share card.
     split_ = {};
-    bool per_expert = false;
-    for (const ExpertTierSpec::Layer& el : s_.layers) per_expert = per_expert || el.has_per_expert();
-    if (s_.peer_split && blocks_.lo.size() > 1 && p.homes > 0 && !per_expert) {
+    if (s_.peer_split && blocks_.lo.size() > 1 && p.homes > 0) {
         std::vector<uint64_t> block_unit(blocks_.lo.size(), 0);
         uint64_t all_unit = 0;
         for (size_t c = 0; c < blocks_.lo.size(); ++c)
