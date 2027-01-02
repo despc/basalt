@@ -4,4 +4,5 @@
 
 namespace basalt::kernels {
 EXL3_PAIR_WARPS(8)
+EXL3_PAIR_DEV_WARPS(8)
 }  // namespace basalt::kernels

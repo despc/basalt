@@ -512,6 +512,65 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     }
     if (!shared_held_ && homes_.ram > 0 && homes_.file > 0 && !ram_class_caps_.empty())
         update_est_ram(tiered_ram_bytes_for(homes_, base_counts_for(per_layer_, homes_.main == 0)));
+    if (split_.on() && !peers_.empty() && peer_init_room_.size() == peers_.size() && !peer_compact_ &&
+        homes_.file > 0 && split_.per.size() == peers_.size()) {
+        // Under multi-peer split, every peer card holds slots in every layer (not whole-layer blocks).
+        // If a card (e.g. a 16 GiB Blackwell peer whose block deal rounded down to integer layers) still has
+        // unused VRAM above its reserve + prefill keep + fetch scratch, expand its per-layer split count so
+        // fast P2P peers hold more hot experts directly and fewer experts spill to SSD.
+        uint64_t one_each_peer = 0;
+        for (int l = 0; l < n_layers_; ++l)
+            one_each_peer += (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+        if (one_each_peer > 0) {
+            const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * p.max_blob;
+            std::vector<int> grown = split_.per;
+            int added = 0;
+            int max_add = homes_.file;
+            for (size_t c = 0; c < peers_.size() && max_add > 0; ++c) {
+                const uint64_t room = peer_init_room_[c];
+                const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) +
+                                      peer_prefill_keep(room) + fetch_need;
+                const int fit = room > keep ? (int) ((room - keep) / one_each_peer) : 0;
+                if (fit > grown[c]) {
+                    const int d = std::min(fit - grown[c], max_add);
+                    grown[c] += d;
+                    added += d;
+                    max_add -= d;
+                }
+            }
+            if (added > 0) {
+                homes_.peer += added;
+                homes_.file -= added;
+                std::vector<size_t> fast_idx, slow_idx;
+                if (s_.gpus.cards.size() == peers_.size() + 1) {
+                    for (size_t c = 0; c < peers_.size(); ++c) {
+                        const int maj = s_.gpus.cards[c + 1].info.cc_major;
+                        if (maj > 0 && maj < 8) slow_idx.push_back(c);
+                        else fast_idx.push_back(c);
+                    }
+                }
+                if (!fast_idx.empty() && !slow_idx.empty()) {
+                    split_.per = grown;
+                    split_.card.clear();
+                    split_.at.clear();
+                    auto append_group = [&](const std::vector<size_t>& idxs) {
+                        std::vector<int> gper;
+                        gper.reserve(idxs.size());
+                        for (size_t c : idxs) gper.push_back(grown[c]);
+                        const core::policy::PeerSplit gs = core::policy::split_homes(gper);
+                        for (size_t r = 0; r < gs.card.size(); ++r) {
+                            split_.card.push_back((uint8_t) idxs[gs.card[r]]);
+                            split_.at.push_back(gs.at[r]);
+                        }
+                    };
+                    append_group(fast_idx);
+                    append_group(slow_idx);
+                } else {
+                    split_ = core::policy::split_homes(grown);
+                }
+            }
+        }
+    }
     if (split_.on() && split_.total() != homes_.peer) {
         if (homes_.peer < split_.total()) {
             split_ = core::policy::split_trim(split_, homes_.peer);

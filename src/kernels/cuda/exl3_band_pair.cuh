@@ -230,9 +230,17 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
     using LW = FastPairLaneWin<N, W>;
     const LW lw(lane);
     const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
-    const int eb = gid & 3, ec0 = (2 * tig) & 3, ec1 = ec0 + 1;
+    const int ec0 = (2 * tig) & 3, ec1 = ec0 + 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int qp_v = (lane >> 2) & 3;
+    const int r_v = ((lane >> 4) << 2) | (lane & 3);
+    const size_t xrow_v = (size_t) (row0 + min(r_v & 3, nc - 1)) * (size_t) n_in;
+    const uint4* __restrict__ xh_v = (const uint4*) ((r_v >= 4 ? x.lo : x.hi) + xrow_v) + (qp_v & 1);
+#else
+    const int eb = gid & 3;
     const size_t xrow = (size_t) (row0 + min(eb, nc - 1)) * (size_t) n_in;
     const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+#endif
     const uint32_t inv_off0 = (uint32_t) (row0 + min(ec0, nc - 1)) * (uint32_t) nb;
     const uint32_t inv_off1 = (uint32_t) (row0 + min(ec1, nc - 1)) * (uint32_t) nb;
 
@@ -249,9 +257,11 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
             for (int half = 0; half < 2; ++half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
                 if (has_next) pair_issue_half_ef<(N > 32)>(wsmem[half ^ 1], pair_tiles, N, 2 * b + half + 1, lane, pol);
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700)
                 uint2 h[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+#endif
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
@@ -263,10 +273,18 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
                     uint32_t w0[LW::NW], a[4];
                     lw.load(t0, w0);
                     lw.frag(w0, a);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                    const uint4 hv = __ldg(xh_v + 16 * b + 8 * half + 2 * i);
+                    mma16816_acc_v(ah0, a, hv);
+                    lw.load(t1, w0);
+                    lw.frag(w0, a);
+                    mma16816_acc_v(ah1, a, hv);
+#else
                     mma16816_acc(ah0, a, h[i].x, h[i].y);
                     lw.load(t1, w0);
                     lw.frag(w0, a);
                     mma16816_acc(ah1, a, h[i].x, h[i].y);
+#endif
                 }
                 __syncwarp();
             }
@@ -309,9 +327,17 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
     const LW lw(lane, n);
     const int TW = n >> 1;
     const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
-    const int eb = gid & 3, ec0 = (2 * tig) & 3, ec1 = ec0 + 1;
+    const int ec0 = (2 * tig) & 3, ec1 = ec0 + 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int qp_v = (lane >> 2) & 3;
+    const int r_v = ((lane >> 4) << 2) | (lane & 3);
+    const size_t xrow_v = (size_t) (row0 + min(r_v & 3, nc - 1)) * (size_t) n_in;
+    const uint4* __restrict__ xh_v = (const uint4*) ((r_v >= 4 ? x.lo : x.hi) + xrow_v) + (qp_v & 1);
+#else
+    const int eb = gid & 3;
     const size_t xrow = (size_t) (row0 + min(eb, nc - 1)) * (size_t) n_in;
     const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+#endif
     const uint32_t inv_off0 = (uint32_t) (row0 + min(ec0, nc - 1)) * (uint32_t) nb;
     const uint32_t inv_off1 = (uint32_t) (row0 + min(ec1, nc - 1)) * (uint32_t) nb;
 
@@ -327,9 +353,11 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
             auto do_half = [&](int half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
                 if (has_next) pair_issue_half_ef<true>(wsmem[half ^ 1], pair_tiles, n, 2 * b + half + 1, lane, pol);
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700)
                 uint2 h[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+#endif
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
@@ -341,10 +369,18 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
                     uint32_t w0[LW::NW], a[4];
                     load_pair_words<KIND, W>(lw, t0, w0);
                     pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                    const uint4 hv = __ldg(xh_v + 16 * b + 8 * half + 2 * i);
+                    mma16816_acc_v(ah0, a, hv);
+                    load_pair_words<KIND, W>(lw, t1, w0);
+                    pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
+                    mma16816_acc_v(ah1, a, hv);
+#else
                     mma16816_acc(ah0, a, h[i].x, h[i].y);
                     load_pair_words<KIND, W>(lw, t1, w0);
                     pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
                     mma16816_acc(ah1, a, h[i].x, h[i].y);
+#endif
                 }
                 __syncwarp();
             };
@@ -802,8 +838,14 @@ __device__ __forceinline__ void exl3_pair_bands_v8_stage(const PairV8Args& a,
 // and hoisted WIDE activation loads; LOW_RATE=false handles high-rate batches up to N=64: WSPEC=18 / 16 are
 // single-window specializations, WSPEC=0 is the mixed-window kernel selecting the block-uniform bucket window.
 // At eight warps the launcher separates W18, so WSPEC=0 only combines low and high W16 rates.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#define BASALT_PAIR_MIN_BLOCKS(NW) ((NW) == 4 ? 2 : 1)
+#else
+#define BASALT_PAIR_MIN_BLOCKS(NW) ((NW) == 4 ? 6 : ((NW) == 5 ? 4 : 3))
+#endif
+
 template<int NWARP, bool LOW_RATE, int WSPEC = 0>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : 3))
+__global__ void __launch_bounds__(32 * NWARP, BASALT_PAIR_MIN_BLOCKS(NWARP))
 exl3_pair_bands_v8_kernel(PairV8Args a) {
     __shared__ float part[2][NWARP][8][16];
     __shared__ float stash_r0[LOW_RATE ? NWARP * 256 : 1];
@@ -874,7 +916,7 @@ __device__ __forceinline__ void exl3_pair_bands_v8_dev_stage(const PairV8DevArgs
 }
 
 template<int NWARP>
-__global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 6 : (NWARP == 5 ? 4 : 3))
+__global__ void __launch_bounds__(32 * NWARP, BASALT_PAIR_MIN_BLOCKS(NWARP))
 exl3_pair_bands_v8_dev_kernel(PairV8DevArgs a) {
     __shared__ float part[2][NWARP][8][16];
     alignas(16) __shared__ uint32_t wsmem[NWARP][2][256];

@@ -213,6 +213,46 @@ __device__ __forceinline__ void mma16816_acc(MmaAcc& acc, const uint32_t (&a)[4]
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+// Volta (sm_70) fast path taking pre-laid-out activation uint4 hv = {b0_0, b1_0, b0_1, b1_1} loaded directly
+// in m8n8k4 layout, eliminating all 4 activation __shfl_sync instructions per MMA (8 per band-pair).
+__device__ __forceinline__ void mma16816_acc_v(MmaAcc& acc, const uint32_t (&a)[4], uint4 hv) {
+    const int lane = threadIdx.x & 31;
+    const int qp = (lane >> 2) & 3;
+    const int r = ((lane >> 4) << 2) | (lane & 3);
+    const int src0 = (r << 2) | ((qp & 1) << 1);
+    const int src1 = src0 | 1;
+
+    const uint32_t a0_0 = __shfl_sync(0xffffffffu, a[0], src0);
+    const uint32_t a0_1 = __shfl_sync(0xffffffffu, a[0], src1);
+    const uint32_t a1_0 = __shfl_sync(0xffffffffu, a[1], src0);
+    const uint32_t a1_1 = __shfl_sync(0xffffffffu, a[1], src1);
+    const uint32_t pa0 = (qp & 2) ? a1_0 : a0_0;
+    const uint32_t pa1 = (qp & 2) ? a1_1 : a0_1;
+
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(acc.c[0]), "+f"(acc.c[1]), "+f"(acc.c[2]), "+f"(acc.c[3]),
+          "+f"(acc.c[4]), "+f"(acc.c[5]), "+f"(acc.c[6]), "+f"(acc.c[7])
+        : "r"(pa0), "r"(pa1), "r"(hv.x), "r"(hv.z));
+
+    const uint32_t a2_0 = __shfl_sync(0xffffffffu, a[2], src0);
+    const uint32_t a2_1 = __shfl_sync(0xffffffffu, a[2], src1);
+    const uint32_t a3_0 = __shfl_sync(0xffffffffu, a[3], src0);
+    const uint32_t a3_1 = __shfl_sync(0xffffffffu, a[3], src1);
+    const uint32_t qa0 = (qp & 2) ? a3_0 : a2_0;
+    const uint32_t qa1 = (qp & 2) ? a3_1 : a2_1;
+
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(acc.c[0]), "+f"(acc.c[1]), "+f"(acc.c[2]), "+f"(acc.c[3]),
+          "+f"(acc.c[4]), "+f"(acc.c[5]), "+f"(acc.c[6]), "+f"(acc.c[7])
+        : "r"(qa0), "r"(qa1), "r"(hv.y), "r"(hv.w));
+}
+#endif
+
 __device__ __forceinline__ void mma16816_fin(const MmaAcc& acc, float (&d)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     const int lane = threadIdx.x & 31;

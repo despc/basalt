@@ -19,6 +19,7 @@
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -308,6 +309,7 @@ private:
     bool lead_fm_ = false;                            ///< the main card quantizes the activations with native_quantize_q8_1
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
+    bool armed_stq_dev_ = false;                      ///< the armed STQ share is pre-armed behind wait_word via v8_dev
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;
@@ -324,6 +326,16 @@ private:
     std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)
     std::vector<uint8_t> stq_layer_;                  ///< [layer] 1 if `layer` runs EXL3/STQ dispatch
     bool has_stq_layers_ = false;
+    std::vector<kernels::Exl3ExpertDesc> h_stq_descs_; ///< [layer * n_expert + e] PAIR1 descriptors for pre-armed v8_dev
+    kernels::Exl3ExpertDesc* d_stq_descs_ = nullptr;   ///< device copy of h_stq_descs_
+    bool stq_descs_ready_ = false;
+    bool stq_v8_dev_ok_ = true;
+    bool stq_v8_dev_loaded_ = false;
+    cudaEvent_t prof_ev_[10] = {};
+    bool prof_armed_ = false;
+    bool prof_fetched_ = false;
+    double prof_ms_[9] = {};
+    int64_t prof_layers_ = 0, prof_groups_ = 0, prof_rows_ = 0;
     bool is_stq_layer(int64_t layer) const {
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }

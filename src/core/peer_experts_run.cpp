@@ -131,6 +131,7 @@ bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t
                 m.dst[r] = r;
                 m.tok[r] = (int32_t) (i / k);
                 m.out_row[r] = (int32_t) i;
+                if (armed_stq_dev_) m.gu_idx[r] = (int32_t) (layer * n_expert_ + ids[i]);
                 row_of_[(size_t) r] = (int32_t) i;
             }
         }
@@ -341,8 +342,72 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             return false;
         }
         if (!ensure_stq_scratch(err)) return false;
+        const bool can_v8_dev = stq_v8_dev_ok_ && !h_stq_descs_.empty() && L.gate_softcap == 0.f && L.up_softcap == 0.f;
+        if (can_v8_dev) {
+            if (!stq_descs_ready_) {
+                const size_t bytes = h_stq_descs_.size() * sizeof(kernels::Exl3ExpertDesc);
+                if (!d_stq_descs_ && !ck(cudaMalloc((void**) &d_stq_descs_, bytes), "stq descs", err)) return false;
+                if (!ck(cudaMemcpy(d_stq_descs_, h_stq_descs_.data(), bytes, cudaMemcpyHostToDevice), "stq descs copy", err))
+                    return false;
+                stq_descs_ready_ = true;
+            }
+            const Meta dm(d_meta_, cap);
+            if (!stq_v8_dev_loaded_) {
+                const int32_t* none = (const int32_t*) (go_map_ + 8);
+                basalt::kernels::exl3_copy_rows(x_map_, d_x_, n_embd_, s);
+                basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map_, d_meta_, dm.full_words, s, lead_fm_);
+                {
+                    basalt::kernels::PdlScope peer_plain(false);
+                    basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, none, dm.ptr, none, none,
+                                                                dm.dst, dm.tok, 4, 1, d_x_, d_scratch_, d_out_, s, 4,
+                                                                L.swiglu_limit);
+                    basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, none, dm.ptr, none, none,
+                                                                dm.dst, dm.tok, 1, 1, d_x_, d_scratch_, d_out_, s, 1,
+                                                                L.swiglu_limit);
+                }
+                basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, 1, n_embd_, s, none);
+                if (p2p_rows_ != nullptr && p2p_join_ != nullptr)
+                    basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) none, s);
+                stq_v8_dev_loaded_ = true;
+            }
+            static const bool kPeerProf = std::getenv("BASALT_PEER_PROF") != nullptr;
+            if (kPeerProf && !prof_ev_[0]) {
+                for (int i = 0; i < 10; ++i) cudaEventCreate(&prof_ev_[i]);
+            }
+            basalt::kernels::wait_word(go_map_, ++go_seq_, s);
+            if (kPeerProf) cudaEventRecord(prof_ev_[0], s);
+            basalt::kernels::exl3_copy_rows(x_map_, d_x_, n_tok * n_embd_, s);
+            if (kPeerProf) cudaEventRecord(prof_ev_[1], s);
+            basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map_, d_meta_, dm.full_words, s, lead_fm_);
+            if (kPeerProf) cudaEventRecord(prof_ev_[2], s);
+            {
+                basalt::kernels::PdlScope peer_plain(false);
+                const int64_t eff_groups = std::max<int64_t>(4, std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_)));
+                basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, dm.gu_idx, dm.ptr, dm.start,
+                                                            dm.count, dm.dst, dm.tok, cap, cap, d_x_, d_scratch_,
+                                                            d_out_, s, std::min(cap, eff_groups), L.swiglu_limit,
+                                                            kPeerProf ? (void*) &prof_ev_[3] : nullptr);
+            }
+            basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
+                                              dm.count + 1);
+            if (kPeerProf) cudaEventRecord(prof_ev_[8], s);
+            prof_armed_ = kPeerProf;
+            prof_fetched_ = false;
+            if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
+                basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
+            }
+            (void) cudaStreamQuery(s);
+            armed_ = queued_ = true;
+            armed_stq_ = true;
+            armed_stq_dev_ = true;
+            armed_tok_ = n_tok;
+            armed_k_ = k;
+            armed_L_ = L;
+            return true;
+        }
         armed_ = true;
         armed_stq_ = true;
+        armed_stq_dev_ = false;
         armed_tok_ = n_tok;
         armed_k_ = k;
         armed_L_ = L;
@@ -350,6 +415,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         return true;
     }
     armed_stq_ = false;
+    armed_stq_dev_ = false;
     const Meta dm(d_meta_, cap);
     // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
     // layout's kernels first run once over an empty plan (mapped words left 0)
@@ -419,7 +485,11 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
     armed_layer_ = layer;
     launched_rows_ = rows;
     launched_direct_ = true;
-    if (armed_stq_) {
+    if (prof_armed_) {
+        prof_groups_ += groups;
+        prof_rows_ += rows;
+    }
+    if (armed_stq_ && !armed_stq_dev_) {
         if (!ok) return false;
         if (groups == 0 && fetched_rows_ == 0) {
             if (p2p_join_ != nullptr && signal_val != 0u) {
@@ -610,6 +680,10 @@ bool PeerExperts::run_fetched(std::string& err) {
         }
     }
     launched_rows_ += fetched_rows_;
+    if (prof_armed_) {
+        cudaEventRecord(prof_ev_[9], s);
+        prof_fetched_ = true;
+    }
     queued_ = true;
     fetched_groups_ = fetched_rows_ = 0;
     return true;

@@ -12,6 +12,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     static const bool kProf = std::getenv("BASALT_DECODE_PROF") != nullptr;
     struct ProfAcc {
         double prep = 0, ids = 0, lkf = 0, gpu = 0, cpu = 0, ssd = 0, pfin = 0;
+        double pr[3] = {}, pf[3] = {};
         int layers = 0, n_cpu = 0, n_ssd = 0, n_peer = 0, n_fetched = 0;
     };
     static ProfAcc g_prof;
@@ -120,13 +121,18 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
     if (multi_peer) {
-        for (size_t c = 0; c < n_mpeers; ++c) {
+        // Raise slower peers (higher indices, e.g. Volta) first so their streams start earliest while
+        // faster P2P peers and CPU are still launching.
+        for (size_t ci = n_mpeers; ci-- > 0;) {
+            const size_t c = ci;
+            const auto tr0 = kProf ? Clk::now() : Clk::time_point{};
             int32_t kind[kLookupK] = {};
             for (int r = 0; r < T * K; ++r) {
                 const int u = uidx[r];
                 kind[r] = (lk.peer[u] && lk.peer_card[u] == (int8_t) c) ? (lk.fetched[u] ? 3 : 2) : 0;
             }
             if (!all_peers[c]->raise(tl, h_ids_, kind, err, 0)) return false;
+            if (kProf && c < 3) g_prof.pr[c] += us(tr0, Clk::now());
         }
     } else if (peer) {
         int32_t kind[kLookupK] = {};
@@ -419,8 +425,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     const bool defer_peer_finish =
         !multi_peer && p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
     if (multi_peer) {
-        for (size_t c = 0; c < n_mpeers; ++c)
+        for (size_t c = 0; c < n_mpeers; ++c) {
+            const auto tf0 = kProf ? Clk::now() : Clk::time_point{};
             if (!all_peers[c]->finish(nullptr, err)) return false;
+            if (kProf && c < 3) g_prof.pf[c] += us(tf0, Clk::now());
+        }
     } else if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
     const auto t_pfin = kProf ? Clk::now() : Clk::time_point{};
     if (kProf) {
@@ -439,10 +448,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (g_prof.layers % 400 == 0) {
             const double w_cnt = g_prof.layers / 40.0;
             basalt::log::info("decode-prof",
-                "per-window (40L, %.0f wins): total=%.2fms | prep=%.2f ids=%.2f lkf=%.2f gpu=%.2f cpu=%.2f ssd=%.2f pfin=%.2f | active/win: cpu=%.1f ssd=%.1f peer=%.1f fetched=%.1f",
+                "per-window (40L, %.0f wins): total=%.2fms | prep=%.2f ids=%.2f lkf=%.2f gpu=%.2f cpu=%.2f ssd=%.2f pfin=%.2f (p0=%.2f p1=%.2f p2=%.2f | raise=%.2f/%.2f/%.2f) | active/win: cpu=%.1f ssd=%.1f peer=%.1f fetched=%.1f",
                 w_cnt, (g_prof.prep+g_prof.ids+g_prof.lkf+g_prof.gpu+g_prof.cpu+g_prof.ssd+g_prof.pfin)/w_cnt,
                 g_prof.prep/w_cnt, g_prof.ids/w_cnt, g_prof.lkf/w_cnt, g_prof.gpu/w_cnt, g_prof.cpu/w_cnt,
                 g_prof.ssd/w_cnt, g_prof.pfin/w_cnt,
+                g_prof.pf[0]/w_cnt, g_prof.pf[1]/w_cnt, g_prof.pf[2]/w_cnt,
+                g_prof.pr[0]/w_cnt, g_prof.pr[1]/w_cnt, g_prof.pr[2]/w_cnt,
                 g_prof.n_cpu/w_cnt, g_prof.n_ssd/w_cnt, g_prof.n_peer/w_cnt, g_prof.n_fetched/w_cnt);
             g_prof = {};
         }

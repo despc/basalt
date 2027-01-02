@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
 #include "peer_experts_internal.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -77,6 +78,9 @@ void PeerExperts::close() {
         if (h_fplan_) cudaFreeHost(h_fplan_);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
         if (fetch_) cudaStreamDestroy(fetch_);
+        if (d_stq_descs_) cudaFree(d_stq_descs_);
+        for (int i = 0; i < 10; ++i)
+            if (prof_ev_[i]) { cudaEventDestroy(prof_ev_[i]); prof_ev_[i] = nullptr; }
     }
     scratch_base_ = nullptr;
     scratch_total_bytes_ = 0;
@@ -111,6 +115,7 @@ void PeerExperts::close() {
     n_ff_ = 0;
     armed_ = false;
     armed_stq_ = false;
+    armed_stq_dev_ = false;
     armed_layer_ = 0;
     queued_ = false;
     plan_experts_.clear();
@@ -119,6 +124,11 @@ void PeerExperts::close() {
     stq_d_types_.clear();
     stq_layer_.clear();
     has_stq_layers_ = false;
+    h_stq_descs_.clear();
+    d_stq_descs_ = nullptr;
+    stq_descs_ready_ = false;
+    stq_v8_dev_ok_ = true;
+    stq_v8_dev_loaded_ = false;
     loaded_.clear();
     evicting_.clear();
     pending_.clear();
@@ -306,6 +316,32 @@ bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::v
         stq_d_types_.resize((size_t) n_layers_);
         stq_layer_.assign((size_t) n_layers_, 0);
     }
+    if (stq_v8_dev_ok_) {
+        const bool geom_ok = basalt::kernels::exl3_expert_v8_dev_supported(n_embd_, n_ff_);
+        bool layer_ok = geom_ok && !gu_types.empty() && (int64_t) gu_types.size() == n_expert_ &&
+                        (int64_t) d_types.size() == n_expert_;
+        if (layer_ok) {
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const int gt = gu_types[(size_t) e], dt = d_types[(size_t) e];
+                if (!basalt::kernels::cpu::stq_pair_supported(gt) || !basalt::kernels::cpu::stq_pair_supported(dt) ||
+                    !basalt::kernels::exl3_expert_supported(gt, dt, n_embd_, n_ff_)) {
+                    layer_ok = false;
+                    break;
+                }
+            }
+        }
+        if (layer_ok) {
+            if (h_stq_descs_.empty()) h_stq_descs_.resize((size_t) (n_layers_ * n_expert_));
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                h_stq_descs_[(size_t) (layer * n_expert_ + e)] =
+                    basalt::kernels::exl3_expert_desc_pair1(gu_types[(size_t) e], d_types[(size_t) e], n_embd_, n_ff_);
+            }
+            stq_descs_ready_ = false;
+        } else {
+            stq_v8_dev_ok_ = false;
+            h_stq_descs_.clear();
+        }
+    }
     stq_gu_types_[(size_t) layer] = std::move(gu_types);
     stq_d_types_[(size_t) layer] = std::move(d_types);
     stq_layer_[(size_t) layer] = 1;
@@ -457,6 +493,33 @@ bool PeerExperts::idle(std::string& err) {
         if (!ck(e, "finish", err)) return false;
     }
     ms_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (prof_armed_) {
+        On on(device_);
+        for (int i = 0; i < 8; ++i) {
+            float dt = 0.f;
+            if (cudaEventElapsedTime(&dt, prof_ev_[i], prof_ev_[i + 1]) == cudaSuccess) prof_ms_[i] += dt;
+        }
+        if (prof_fetched_) {
+            float dt = 0.f;
+            if (cudaEventElapsedTime(&dt, prof_ev_[8], prof_ev_[9]) == cudaSuccess) prof_ms_[8] += dt;
+        }
+        prof_layers_++;
+        if (prof_layers_ % 400 == 0) {
+            const double w = prof_layers_ / 40.0;
+            double sum = 0;
+            for (int i = 0; i < 9; ++i) sum += prof_ms_[i];
+            basalt::log::info("peer-gpu-prof",
+                "GPU %d (40L, %.0f wins): gpu_tot=%.2fms | cx=%.2f cm=%.2f in=%.2f gu=%.2f mid=%.2f dn=%.2f out=%.2f scat=%.2f fetch=%.2f | grp/L=%.2f row/L=%.2f",
+                device_, w, sum / w,
+                prof_ms_[0] / w, prof_ms_[1] / w, prof_ms_[2] / w, prof_ms_[3] / w,
+                prof_ms_[4] / w, prof_ms_[5] / w, prof_ms_[6] / w, prof_ms_[7] / w, prof_ms_[8] / w,
+                (double) prof_groups_ / prof_layers_, (double) prof_rows_ / prof_layers_);
+            for (int i = 0; i < 9; ++i) prof_ms_[i] = 0;
+            prof_layers_ = prof_groups_ = prof_rows_ = 0;
+        }
+        prof_armed_ = false;
+        prof_fetched_ = false;
+    }
     queued_ = false;
     return true;
 }
