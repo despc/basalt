@@ -331,6 +331,15 @@ private:
     bool stq_descs_ready_ = false;
     bool stq_v8_dev_ok_ = true;
     bool stq_v8_dev_loaded_ = false;
+    struct ArmGraph {
+        int64_t n_tok = 0, k = 0, eff_groups = 0;
+        const float* x_map = nullptr;
+        float* dst_rows = nullptr;
+        uint32_t* join_word = nullptr;
+        float swiglu_limit = 0.0f;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<ArmGraph> arm_graphs_;
     cudaEvent_t prof_ev_[10] = {};
     bool prof_armed_ = false;
     bool prof_fetched_ = false;
@@ -357,7 +366,7 @@ private:
     void* d_fplan_ = nullptr;
     int fetched_groups_ = 0, fetched_rows_ = 0;       ///< what the last raise planned in scratch slots, not yet queued
     /// The entries of `kind` 3 into h_fplan_: each fetched expert's slot and the entries that use it.
-    bool plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err);
+    bool plan_fetched(int64_t layer, const int32_t* ids, int64_t n, const int32_t* kind, std::string& err);
     /// The layouts whose kernels have run on this card: the first share of a layout runs them with an empty plan first
     std::vector<kernels::NativeExpertLayout> loaded_;
     /// Spins until the stream has run what was queued.

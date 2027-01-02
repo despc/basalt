@@ -527,9 +527,13 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             int added = 0;
             int max_add = homes_.file;
             for (size_t c = 0; c < peers_.size() && max_add > 0; ++c) {
-                const uint64_t room = peer_init_room_[c];
+                const uint64_t room = peers_[c]->room();
+                const uint64_t p2p_fetch = peers_[c]->p2p_output() ? fetch_need : 0;
+                // Keep reserve + 256 MiB prefill workspace + 384 MiB for cudaHostRegister page tables & CUDA runtime.
+                const uint64_t prefill_pad = std::min<uint64_t>(peer_prefill_keep(room), 256ull << 20);
+                const uint64_t driver_pad = 384ull << 20;
                 const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) +
-                                      peer_prefill_keep(room) + fetch_need;
+                                      prefill_pad + p2p_fetch + driver_pad;
                 const int fit = room > keep ? (int) ((room - keep) / one_each_peer) : 0;
                 if (fit > grown[c]) {
                     const int d = std::min(fit - grown[c], max_add);

@@ -6,14 +6,18 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 
 namespace basalt::core {
 namespace {
 
-constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
-constexpr int kDepth = 96;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
+constexpr uint32_t kPiece = 512u << 10;  // 512 KiB pieces halve io_uring SQE/CQE overhead per 9.5 MiB expert
+constexpr int kDepth = 32;               // 32 * 512 KiB = 16 MiB in flight on NVMe
+constexpr int kStageBufs = 48;           // 16 extra staging buffers let refill() submit next SQEs BEFORE staged memcpy
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
@@ -40,7 +44,7 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, platform
     std::string why;
     if (direct_.open(path, why, kReaders, cache, fd)) {
         if (direct_.needs_alignment()) {   // otherwise every piece lands in its place
-            stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+            stage_ = (uint8_t*) platform::alloc_aligned(kStage * kStageBufs, kAlign);
             if (stage_ == nullptr) {
                 err = "cannot allocate the file read buffers";
                 return false;
@@ -189,17 +193,19 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     const auto by_cache = [&](const Piece& p) { landed(p, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip)); };
     size_t next = 0;
     int in_flight = 0;
-    int piece_of[kDepth] = {};
-    bool active[kDepth] = {};
+    int piece_of[kStageBufs] = {};
+    bool active[kStageBufs] = {};
     std::string err;
-    // Queue the free destinations together. A partial submission owns exactly its accepted prefix.
-    int free_buf[kDepth];
-    int available = kDepth;
-    for (int i = 0; i < kDepth; ++i) free_buf[i] = i;
+    // Extra staging buffers beyond kDepth let us refill io_uring BEFORE running staged memcpy,
+    // overlapping NVMe DMA with host copy into pinned CUDA RAM.
+    int free_buf[kStageBufs];
+    int available = kStageBufs;
+    for (int i = 0; i < kStageBufs; ++i) free_buf[i] = i;
     const auto refill = [&]() {
-        while (available && next < pieces_.size()) {
+        while (available > 0 && in_flight < kDepth && next < pieces_.size()) {
             platform::ReadRequest requests[kDepth];
-            const size_t count = std::min((size_t) available, pieces_.size() - next);
+            const size_t cap = (size_t) std::min(available, kDepth - in_flight);
+            const size_t count = std::min(cap, pieces_.size() - next);
             for (size_t j = 0; j < count; ++j) {
                 const int buf = free_buf[available - 1 - (int) j];
                 const Piece& pc = pieces_[next + j];
@@ -218,11 +224,24 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     };
     refill();
     platform::Completion done[kDepth];
+    struct PendingCopy {
+        int buf;
+        int piece;
+    };
+    PendingCopy to_copy[kDepth];
+    static const bool kSsdProf = std::getenv("BASALT_SSD_PROF") != nullptr;
+    static std::atomic<int64_t> g_blobs{0}, g_direct{0}, g_staged{0}, g_wait_us{0}, g_copy_us{0};
+    if (kSsdProf) g_blobs.fetch_add((int64_t) blobs.size(), std::memory_order_relaxed);
     while (in_flight > 0) {
+        const auto tw0 = kSsdProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const int n = direct_.wait(done, kDepth, -1);
+        if (kSsdProf) {
+            const auto tw1 = std::chrono::steady_clock::now();
+            g_wait_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(tw1 - tw0).count(), std::memory_order_relaxed);
+        }
         if (n <= 0) {
             direct_.close();
-            for (int buf = 0; buf < kDepth; ++buf) {
+            for (int buf = 0; buf < kStageBufs; ++buf) {
                 if (active[buf]) {
                     by_cache(pieces_[(size_t) piece_of[buf]]);
                     active[buf] = false;
@@ -231,23 +250,55 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             while (next < pieces_.size()) by_cache(pieces_[next++]);
             break;
         }
+        int n_copy = 0;
         for (int c = 0; c < n; ++c) {
             if (done[c].tag == platform::DirectFile::WAKE_TAG) continue;
-            if (done[c].tag >= (uint64_t) kDepth) continue;
+            if (done[c].tag >= (uint64_t) kStageBufs) continue;
             const int buf = (int) done[c].tag;
             if (!active[buf]) continue;
-            const Piece& p = pieces_[(size_t) piece_of[buf]];
+            const int pi = piece_of[buf];
+            const Piece& p = pieces_[(size_t) pi];
             active[buf] = false;
             --in_flight;
-            if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p, true);
-            else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
+            if (done[c].ok && p.direct && done[c].bytes == p.length) {
+                if (kSsdProf) g_direct.fetch_add(1, std::memory_order_relaxed);
+                landed(p, true);
+                free_buf[available++] = buf;
+            } else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
+                to_copy[n_copy++] = {buf, pi};
+            } else {
+                by_cache(p);
+                free_buf[available++] = buf;
+            }
+        }
+        // Submit next io_uring batch immediately using spare staging buffers BEFORE running staged memcpy.
+        refill();
+        if (n_copy > 0) {
+            const auto tc0 = kSsdProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            for (int i = 0; i < n_copy; ++i) {
+                const int buf = to_copy[i].buf;
+                const Piece& p = pieces_[(size_t) to_copy[i].piece];
                 std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
                 landed(p, true);
+                free_buf[available++] = buf;
             }
-            else by_cache(p);
-            free_buf[available++] = buf;
+            if (kSsdProf) {
+                const auto tc1 = std::chrono::steady_clock::now();
+                g_copy_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(tc1 - tc0).count(), std::memory_order_relaxed);
+                g_staged.fetch_add(n_copy, std::memory_order_relaxed);
+            }
+            refill();
         }
-        refill();
+    }
+    if (kSsdProf) {
+        const int64_t nb = g_blobs.load(std::memory_order_relaxed);
+        static std::atomic<int64_t> g_last_log{0};
+        if (nb - g_last_log.load(std::memory_order_relaxed) >= 100) {
+            g_last_log.store(nb, std::memory_order_relaxed);
+            basalt::log::info("ssd-prof", "FileReads: blobs=%lld direct_pcs=%lld staged_pcs=%lld wait=%.1fms memcpy=%.1fms",
+                              (long long) nb, (long long) g_direct.load(), (long long) g_staged.load(),
+                              (double) g_wait_us.load() / 1000.0, (double) g_copy_us.load() / 1000.0);
+        }
     }
     return ok;
 }

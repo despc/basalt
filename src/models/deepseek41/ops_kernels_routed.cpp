@@ -134,6 +134,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             if (!all_peers[c]->raise(tl, h_ids_, kind, err, 0)) return false;
             if (kProf && c < 3) g_prof.pr[c] += us(tr0, Clk::now());
         }
+        // Queue fetched experts on fast P2P peers immediately after raise (before CPU/main GPU dispatch)
+        // so their compute overlaps main-GPU plan building and execution.
+        for (size_t c = 0; c < n_mpeers; ++c)
+            if (!all_peers[c]->run_fetched(err)) return false;
     } else if (peer) {
         int32_t kind[kLookupK] = {};
         for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
@@ -341,11 +345,8 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             tier_->release_fetch(st);
         }
     }
-    // the second card's fetched experts run once their copies land, long after these launches
-    if (multi_peer) {
-        for (size_t c = 0; c < n_mpeers; ++c)
-            if (!all_peers[c]->run_fetched(err)) return false;
-    } else if (peer && !peer->run_fetched(err)) return false;
+    // the second card's fetched experts run once their copies land, long after these launches (multi_peer already queued above)
+    if (!multi_peer && peer && !peer->run_fetched(err)) return false;
     // Start speculative L+1 SSD prefetch while this layer's GPU, CPU, and peer experts run.
     start_ahead(il, T);
     // Stream landed SSD experts straight onto the main GPU (fetch_scratch) in parallel with CPU and peer work,
@@ -487,7 +488,7 @@ void KernelOps::start_ahead(int il, int T) {
     const int n = T * g_.n_used;
     for (int s = 0, i = 0; i < n;) {
         if (h[i] != kIdPending) ++i;
-        else if (++s > 2048) return;
+        else if (++s > 8192) return;
         else platform::cpu_relax();
     }
     std::atomic_thread_fence(std::memory_order_acquire);

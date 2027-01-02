@@ -371,31 +371,84 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
                 stq_v8_dev_loaded_ = true;
             }
             static const bool kPeerProf = std::getenv("BASALT_PEER_PROF") != nullptr;
+            static const bool kNoArmGraph = std::getenv("BASALT_NO_PEER_GRAPH") != nullptr;
             if (kPeerProf && !prof_ev_[0]) {
                 for (int i = 0; i < 10; ++i) cudaEventCreate(&prof_ev_[i]);
             }
-            basalt::kernels::wait_word(go_map_, ++go_seq_, s);
-            if (kPeerProf) cudaEventRecord(prof_ev_[0], s);
-            basalt::kernels::exl3_copy_rows(x_map_, d_x_, n_tok * n_embd_, s);
-            if (kPeerProf) cudaEventRecord(prof_ev_[1], s);
-            basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map_, d_meta_, dm.full_words, s, lead_fm_);
-            if (kPeerProf) cudaEventRecord(prof_ev_[2], s);
-            {
-                basalt::kernels::PdlScope peer_plain(false);
-                const int64_t eff_groups = std::max<int64_t>(4, std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_)));
-                basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, dm.gu_idx, dm.ptr, dm.start,
-                                                            dm.count, dm.dst, dm.tok, cap, cap, d_x_, d_scratch_,
-                                                            d_out_, s, std::min(cap, eff_groups), L.swiglu_limit,
-                                                            kPeerProf ? (void*) &prof_ev_[3] : nullptr);
+            const int64_t eff_groups = std::min(cap, std::max<int64_t>(4, std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_))));
+            float* dst_rows = p2p_rows_ ? p2p_rows_ : rows_map_;
+            uint32_t* join_word = (p2p_rows_ != nullptr && p2p_join_ != nullptr) ? p2p_join_ : nullptr;
+            bool launched_graph = false;
+            if (!kPeerProf && !kNoArmGraph) {
+                cudaGraphExec_t exec = nullptr;
+                for (const ArmGraph& ag : arm_graphs_) {
+                    if (ag.n_tok == n_tok && ag.k == k && ag.eff_groups == eff_groups &&
+                        ag.x_map == x_map_ && ag.dst_rows == dst_rows && ag.join_word == join_word &&
+                        ag.swiglu_limit == L.swiglu_limit) {
+                        exec = ag.exec;
+                        break;
+                    }
+                }
+                if (!exec) {
+                    cudaGraph_t graph = nullptr;
+                    if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        basalt::kernels::wait_word(go_map_, 1u, s);
+                        basalt::kernels::exl3_copy_rows(x_map_, d_x_, n_tok * n_embd_, s);
+                        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map_, d_meta_, dm.full_words, s, lead_fm_);
+                        {
+                            basalt::kernels::PdlScope peer_plain(false);
+                            basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, dm.gu_idx, dm.ptr, dm.start,
+                                                                        dm.count, dm.dst, dm.tok, cap, cap, d_x_, d_scratch_,
+                                                                        d_out_, s, eff_groups, L.swiglu_limit);
+                        }
+                        basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, cap, n_embd_, s, dm.count + 1);
+                        if (join_word) basalt::kernels::signal_word_if_nonzero(join_word, (const uint32_t*) (dm.count + 2), s);
+                        if (cudaStreamEndCapture(s, &graph) == cudaSuccess && graph != nullptr) {
+                            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
+                                arm_graphs_.push_back({n_tok, k, eff_groups, x_map_, dst_rows, join_word, L.swiglu_limit, exec});
+                            } else {
+                                exec = nullptr;
+                                (void) cudaGetLastError();
+                            }
+                            cudaGraphDestroy(graph);
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (exec) {
+                    *(volatile uint32_t*) go_ = 0u;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    go_seq_ = 1u;
+                    if (cudaGraphLaunch(exec, s) == cudaSuccess) {
+                        launched_graph = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
             }
-            basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, cap, n_embd_, s,
-                                              dm.count + 1);
-            if (kPeerProf) cudaEventRecord(prof_ev_[8], s);
+            if (!launched_graph) {
+                basalt::kernels::wait_word(go_map_, ++go_seq_, s);
+                if (kPeerProf) cudaEventRecord(prof_ev_[0], s);
+                basalt::kernels::exl3_copy_rows(x_map_, d_x_, n_tok * n_embd_, s);
+                if (kPeerProf) cudaEventRecord(prof_ev_[1], s);
+                basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map_, d_meta_, dm.full_words, s, lead_fm_);
+                if (kPeerProf) cudaEventRecord(prof_ev_[2], s);
+                {
+                    basalt::kernels::PdlScope peer_plain(false);
+                    basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, dm.gu_idx, dm.ptr, dm.start,
+                                                                dm.count, dm.dst, dm.tok, cap, cap, d_x_, d_scratch_,
+                                                                d_out_, s, eff_groups, L.swiglu_limit,
+                                                                kPeerProf ? (void*) &prof_ev_[3] : nullptr);
+                }
+                basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, cap, n_embd_, s, dm.count + 1);
+                if (kPeerProf) cudaEventRecord(prof_ev_[8], s);
+                if (join_word) basalt::kernels::signal_word_if_nonzero(join_word, (const uint32_t*) (dm.count + 2), s);
+            }
             prof_armed_ = kPeerProf;
             prof_fetched_ = false;
-            if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
-                basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
-            }
             (void) cudaStreamQuery(s);
             armed_ = queued_ = true;
             armed_stq_ = true;
@@ -470,7 +523,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
     int groups = 0, rows = 0;
     const int64_t cap = armed_tok_ * armed_k_;
     bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
-    if (ok && scratch_used_ > 0) ok = plan_fetched(ids, cap, kind, err);
+    if (ok && scratch_used_ > 0) ok = plan_fetched(layer, ids, cap, kind, err);
     if (ok && p2p_join_ != nullptr && signal_val != 0u) {
         const Meta hm(h_meta_, cap);
         if (fetched_rows_ > 0) {
@@ -573,7 +626,7 @@ bool PeerExperts::fetch_busy() const {
     return scratch_used_ > 0 && fetch_ev_ != nullptr && cudaEventQuery(fetch_ev_) == cudaErrorNotReady;
 }
 
-bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err) {
+bool PeerExperts::plan_fetched(int64_t layer, const int32_t* ids, int64_t n, const int32_t* kind, std::string& err) {
     const Meta m(h_fplan_, n);
     fplan_experts_.clear();
     int groups = 0, rows = 0;
@@ -637,6 +690,7 @@ bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kin
             m.dst[r] = r;
             m.tok[r] = (int32_t) (i / armed_k_);
             m.out_row[r] = (int32_t) i;
+            if (armed_stq_dev_) m.gu_idx[r] = (int32_t) (layer * n_expert_ + ids[i]);
         }
     }
     m.start[groups] = rows;
@@ -655,7 +709,24 @@ bool PeerExperts::run_fetched(std::string& err) {
     On on(device_);
     const cudaStream_t s = stream_;
     if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
-    if (armed_stq_) {
+    if (armed_stq_dev_) {
+        const int64_t cap = armed_tok_ * armed_k_;
+        const Meta dm(d_fplan_, cap);
+        std::atomic_thread_fence(std::memory_order_release);
+        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, fplan_map_, d_fplan_, dm.full_words, s, lead_fm_);
+        {
+            basalt::kernels::PdlScope peer_plain(false);
+            const int64_t eff_groups = std::min<int64_t>(cap, std::max<int64_t>(4, fetched_groups_));
+            basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, dm.gu_idx, dm.ptr, dm.start,
+                                                        dm.count, dm.dst, dm.tok, cap, fetched_rows_, d_x_,
+                                                        d_scratch_, d_out_, s, eff_groups, armed_L_.swiglu_limit);
+        }
+        basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, fetched_rows_,
+                                          n_embd_, s, dm.count + 1);
+        if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
+            basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
+        }
+    } else if (armed_stq_) {
         if (!launch_stq_v8(armed_layer_, armed_tok_ * armed_k_, h_fplan_, fplan_map_, d_fplan_,
                            fplan_experts_, fetched_groups_, fetched_rows_, s, err))
             return false;

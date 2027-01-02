@@ -549,7 +549,8 @@ private:
         return visit_reads_ || frozen() || looks_.empty() ? nullptr : &looks_[base];
     }
     /// Start file reads into RAM, protecting every expert in ids. Mark the reads in reading.
-    bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err,
+                     const int32_t* skip_ids = nullptr, int n_skip = 0);
     /// Every read of the last batch has landed. A failed one leaves its RAM place vacant.
     bool finish_reads(std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
@@ -762,7 +763,7 @@ private:
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
     // Speculative L+1 SSD prefetch reader (separate FileReads so it overlaps current layer's reads/compute).
-    static constexpr int kMaxAhead = 2;
+    static constexpr int kMaxAhead = 3;
     core::FileReads ahead_reads_;
     int ahead_layer_ = -1;
     int ahead_count_ = 0;
@@ -771,7 +772,8 @@ private:
     FileReads::ReadState ahead_states_[kMaxAhead] = {};
     std::vector<core::FileReads::Blob> ahead_blobs_;
     void reap_ahead(bool wait);
-    void collect_ahead(int layer, const int32_t* ids, int k);
+    void collect_ahead_before(int layer, const int32_t* ids, int k, int32_t* pending_out, int& n_pending);
+    void wait_ahead_hits(int layer, const int32_t* ids, int k);
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     bool visit_reads_ = false;              ///< visit, not lookup, reads the file experts
     uint64_t visits_ = 0;                   ///< the visits so far, visited_'s clock (stamp_ follows a window later)

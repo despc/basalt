@@ -79,6 +79,8 @@ void PeerExperts::close() {
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
         if (fetch_) cudaStreamDestroy(fetch_);
         if (d_stq_descs_) cudaFree(d_stq_descs_);
+        for (ArmGraph& ag : arm_graphs_)
+            if (ag.exec) cudaGraphExecDestroy(ag.exec);
         for (int i = 0; i < 10; ++i)
             if (prof_ev_[i]) { cudaEventDestroy(prof_ev_[i]); prof_ev_[i] = nullptr; }
     }
@@ -129,6 +131,7 @@ void PeerExperts::close() {
     stq_descs_ready_ = false;
     stq_v8_dev_ok_ = true;
     stq_v8_dev_loaded_ = false;
+    arm_graphs_.clear();
     loaded_.clear();
     evicting_.clear();
     pending_.clear();

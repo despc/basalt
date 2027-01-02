@@ -195,8 +195,13 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    collect_ahead(layer, ids, k);
-    if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    int32_t ahead_pend[kMaxAhead] = {};
+    int n_ahead_pend = 0;
+    collect_ahead_before(layer, ids, k, ahead_pend, n_ahead_pend);
+    if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ &&
+        !read_misses(layer, ids, k, lk.reading, err, ahead_pend, n_ahead_pend))
+        return false;
+    if (n_ahead_pend > 0) wait_ahead_hits(layer, ids, k);
     if (direct_vram_ssd_ || visit_reads_) std::fill(lk.reading, lk.reading + k, false);
     int n_main_hits = 0, n_peer_hits = 0;
     for (int i = 0; i < k; ++i) {
@@ -512,7 +517,8 @@ void ExpertTier::finish_cpu() {
     }
 }
 
-bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err,
+                             const int32_t* skip_ids, int n_skip) {
     // Shared canonical RAM backing every expert (homes file == 0, so reads_ never opens): a victim picked here
     // would overwrite another expert's canonical slot in the shared region. Unreachable while that holds; refuse
     // the eviction refill rather than corrupt the region if the invariant ever breaks.
@@ -552,7 +558,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
-        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_blob(layer, e))) {
+        bool in_ahead = false;
+        for (int s = 0; s < n_skip; ++s)
+            if (skip_ids[s] == e) { in_ahead = true; break; }
+        if (in_ahead || e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_blob(layer, e))) {
             for (int j = 0; j < i; ++j) {
                 if (!reading[j] || ids[j] != e) continue;
                 reading[i] = true;
@@ -649,8 +658,9 @@ void ExpertTier::reap_ahead(bool wait) {
     if (layer < 0 || layer >= n_layers_) return;
     const size_t base = (size_t) layer * n_expert_;
     for (int i = 0; i < cnt; ++i) {
-        const int e = ahead_experts_[i];
         const int32_t slot = ahead_slots_[i];
+        if (slot < 0) continue;   // already claimed early by collect_ahead_before / wait_ahead_hits
+        const int e = ahead_experts_[i];
         const bool landed = ok && ahead_states_[i].load(std::memory_order_acquire) == FileReads::State::Ready;
         if (landed && e >= 0 && e < n_expert_ && ram_idx_[base + e] < 0) {
             ram_idx_[base + e] = slot;
@@ -661,15 +671,69 @@ void ExpertTier::reap_ahead(bool wait) {
     }
 }
 
-void ExpertTier::collect_ahead(int layer, const int32_t* ids, int k) {
+void ExpertTier::collect_ahead_before(int layer, const int32_t* ids, int k, int32_t* pending_out, int& n_pending) {
+    n_pending = 0;
     if (!ahead_reads_.busy()) return;
-    bool hit = false;
-    if (ahead_layer_ == layer) {
-        for (int j = 0; j < ahead_count_ && !hit; ++j)
+    static const bool kSsdProf = std::getenv("BASALT_SSD_PROF") != nullptr;
+    static int64_t g_ah_batches = 0, g_ah_ready = 0, g_ah_pend = 0, g_ah_miss = 0;
+    if (kSsdProf && ahead_layer_ == layer) {
+        ++g_ah_batches;
+        for (int j = 0; j < ahead_count_; ++j) {
+            if (ahead_slots_[j] < 0) continue;
+            const int e = ahead_experts_[j];
+            bool needed = false;
             for (int i = 0; i < k; ++i)
-                if (ids[i] == ahead_experts_[j]) { hit = true; break; }
+                if (ids[i] == e) { needed = true; break; }
+            if (!needed) ++g_ah_miss;
+            else if (ahead_states_[j].load(std::memory_order_acquire) == FileReads::State::Ready) ++g_ah_ready;
+            else ++g_ah_pend;
+        }
+        if ((g_ah_batches % 200) == 0) {
+            basalt::log::info("ssd-prof", "ahead: batches=%lld hit_ready=%lld hit_pend=%lld miss=%lld (hit_rate=%.1f%%)",
+                              (long long) g_ah_batches, (long long) g_ah_ready, (long long) g_ah_pend, (long long) g_ah_miss,
+                              100.0 * (double) (g_ah_ready + g_ah_pend) / std::max<double>(1.0, (double) (g_ah_ready + g_ah_pend + g_ah_miss)));
+        }
     }
-    reap_ahead(hit);
+    // Non-blocking reap first: if the entire prefetch batch already finished, claim all slots at zero cost.
+    reap_ahead(false);
+    if (!ahead_reads_.busy() || ahead_layer_ != layer) return;
+    const size_t base = (size_t) layer * n_expert_;
+    for (int j = 0; j < ahead_count_; ++j) {
+        const int32_t slot = ahead_slots_[j];
+        if (slot < 0) continue;
+        const int e = ahead_experts_[j];
+        bool needed = false;
+        for (int i = 0; i < k; ++i)
+            if (ids[i] == e) { needed = true; break; }
+        if (!needed) continue;
+        const auto st = ahead_states_[j].load(std::memory_order_acquire);
+        if (st == FileReads::State::Ready && e >= 0 && e < n_expert_ && ram_idx_[base + e] < 0) {
+            ram_idx_[base + e] = slot;
+            ahead_slots_[j] = -1;
+        } else if (st == FileReads::State::Pending) {
+            pending_out[n_pending++] = e;
+        }
+    }
+}
+
+void ExpertTier::wait_ahead_hits(int layer, const int32_t* ids, int k) {
+    if (!ahead_reads_.busy() || ahead_layer_ != layer) return;
+    const size_t base = (size_t) layer * n_expert_;
+    for (int j = 0; j < ahead_count_; ++j) {
+        const int32_t slot = ahead_slots_[j];
+        if (slot < 0) continue;
+        const int e = ahead_experts_[j];
+        bool needed = false;
+        for (int i = 0; i < k; ++i)
+            if (ids[i] == e) { needed = true; break; }
+        if (!needed) continue;
+        std::string ignored;
+        if (ahead_reads_.wait_one(ahead_states_[j], ignored) && e >= 0 && e < n_expert_ && ram_idx_[base + e] < 0) {
+            ram_idx_[base + e] = slot;
+            ahead_slots_[j] = -1;
+        }
+    }
+    reap_ahead(false);
 }
 
 void ExpertTier::prefetch_next_ssd(int next_layer, const int32_t* ids, int n) {
