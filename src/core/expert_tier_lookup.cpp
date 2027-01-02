@@ -201,7 +201,28 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ &&
         !read_misses(layer, ids, k, lk.reading, err, ahead_pend, n_ahead_pend))
         return false;
-    if (n_ahead_pend > 0) wait_ahead_hits(layer, ids, k);
+    // Mark any still-pending ahead-prefetched experts as reading (with negative read_index_ = -(j + 1))
+    // so lookup() returns immediately without blocking raise() / peer GPUs / CPU pool; next_landed()
+    // waits for them in parallel during the SSD phase.
+    if (n_ahead_pend > 0 && reads_.is_open() && !direct_vram_ssd_ && !visit_reads_) {
+        const size_t base = (size_t) layer * n_expert_;
+        for (int j = 0; j < ahead_count_; ++j) {
+            const int32_t slot = ahead_slots_[j];
+            if (slot < 0) continue;
+            const int e = ahead_experts_[j];
+            bool matched = false;
+            for (int i = 0; i < k; ++i) {
+                if (ids[i] != e) continue;
+                if (!matched) {
+                    if (e >= 0 && e < n_expert_ && ram_idx_[base + e] < 0) ram_idx_[base + e] = slot;
+                    ahead_slots_[j] = -1;
+                    matched = true;
+                }
+                lk.reading[i] = true;
+                read_index_[i] = -(j + 1);
+            }
+        }
+    }
     if (direct_vram_ssd_ || visit_reads_) std::fill(lk.reading, lk.reading + k, false);
     int n_main_hits = 0, n_peer_hits = 0;
     for (int i = 0; i < k; ++i) {
@@ -609,8 +630,47 @@ bool ExpertTier::visit(int layer, const int32_t* ids, int k, bool* reading, std:
 }
 
 int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err) {
-    const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
-    return (n > 0 || finish_reads(err)) ? n : -1;
+    bool has_ahead = false;
+    for (int i = 0; i < k; ++i)
+        if (reading[i] && read_index_[i] < 0) { has_ahead = true; break; }
+    if (!has_ahead) {
+        const int n = reads_.next_landed(read_states_, read_index_, reading, landed, k);
+        return (n > 0 || finish_reads(err)) ? n : -1;
+    }
+    for (;;) {
+        int first_pend_i = -1;
+        int count = 0;
+        for (int i = 0; i < k; ++i) {
+            landed[i] = false;
+            if (!reading[i]) continue;
+            const int idx = read_index_[i];
+            const FileReads::ReadState& state = idx >= 0 ? read_states_[idx] : ahead_states_[-idx - 1];
+            switch (state.load(std::memory_order_acquire)) {
+                case FileReads::State::Pending:
+                    if (first_pend_i < 0) first_pend_i = i;
+                    break;
+                case FileReads::State::Ready:
+                    reading[i] = false;
+                    landed[i] = true;
+                    ++count;
+                    break;
+                case FileReads::State::Failed:
+                    err = "cannot read an expert from the pack";
+                    return -1;
+            }
+        }
+        if (count > 0) return count;
+        if (first_pend_i < 0) {
+            reap_ahead(false);
+            return finish_reads(err) ? 0 : -1;
+        }
+        const int idx = read_index_[first_pend_i];
+        if (idx >= 0) {
+            if (!reads_.wait_one(read_states_[idx], err)) return -1;
+        } else {
+            if (!ahead_reads_.wait_one(ahead_states_[-idx - 1], err)) return -1;
+        }
+    }
 }
 
 bool ExpertTier::finish_reads(std::string& err) {
