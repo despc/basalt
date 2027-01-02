@@ -399,9 +399,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
                             basalt::kernels::PdlScope peer_plain(false);
                             basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, dm.gu_idx, dm.ptr, dm.start,
                                                                         dm.count, dm.dst, dm.tok, cap, cap, d_x_, d_scratch_,
-                                                                        d_out_, s, eff_groups, L.swiglu_limit);
+                                                                        dst_rows ? dst_rows : d_out_, s, eff_groups, L.swiglu_limit,
+                                                                        nullptr, dst_rows ? dm.out_row : nullptr);
                         }
-                        basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, cap, n_embd_, s, dm.count + 1);
                         if (join_word) basalt::kernels::signal_word_if_nonzero(join_word, (const uint32_t*) (dm.count + 2), s);
                         if (cudaStreamEndCapture(s, &graph) == cudaSuccess && graph != nullptr) {
                             if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
@@ -440,10 +440,10 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
                     basalt::kernels::PdlScope peer_plain(false);
                     basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, dm.gu_idx, dm.ptr, dm.start,
                                                                 dm.count, dm.dst, dm.tok, cap, cap, d_x_, d_scratch_,
-                                                                d_out_, s, eff_groups, L.swiglu_limit,
-                                                                kPeerProf ? (void*) &prof_ev_[3] : nullptr);
+                                                                dst_rows ? dst_rows : d_out_, s, eff_groups, L.swiglu_limit,
+                                                                kPeerProf ? (void*) &prof_ev_[3] : nullptr,
+                                                                dst_rows ? dm.out_row : nullptr);
                 }
-                basalt::kernels::scatter_rows_f32(d_out_, dst_rows, dm.out_row, cap, n_embd_, s, dm.count + 1);
                 if (kPeerProf) cudaEventRecord(prof_ev_[8], s);
                 if (join_word) basalt::kernels::signal_word_if_nonzero(join_word, (const uint32_t*) (dm.count + 2), s);
             }
@@ -714,15 +714,16 @@ bool PeerExperts::run_fetched(std::string& err) {
         const Meta dm(d_fplan_, cap);
         std::atomic_thread_fence(std::memory_order_release);
         basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, fplan_map_, d_fplan_, dm.full_words, s, lead_fm_);
+        float* dst_rows = p2p_rows_ ? p2p_rows_ : rows_map_;
         {
             basalt::kernels::PdlScope peer_plain(false);
             const int64_t eff_groups = std::min<int64_t>(cap, std::max<int64_t>(4, fetched_groups_));
             basalt::kernels::exl3_expert_grouped_v8_dev(n_embd_, n_ff_, d_stq_descs_, dm.gu_idx, dm.ptr, dm.start,
                                                         dm.count, dm.dst, dm.tok, cap, fetched_rows_, d_x_,
-                                                        d_scratch_, d_out_, s, eff_groups, armed_L_.swiglu_limit);
+                                                        d_scratch_, dst_rows ? dst_rows : d_out_, s, eff_groups,
+                                                        armed_L_.swiglu_limit, nullptr,
+                                                        dst_rows ? dm.out_row : nullptr);
         }
-        basalt::kernels::scatter_rows_f32(d_out_, p2p_rows_ ? p2p_rows_ : rows_map_, dm.out_row, fetched_rows_,
-                                          n_embd_, s, dm.count + 1);
         if (p2p_rows_ != nullptr && p2p_join_ != nullptr) {
             basalt::kernels::signal_word_if_nonzero(p2p_join_, (const uint32_t*) (dm.count + 2), s);
         }

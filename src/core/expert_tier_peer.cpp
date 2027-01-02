@@ -199,8 +199,9 @@ void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps
     peer_gbps = card_gbps(p->device());
 }
 
-int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const {
+int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks, uint64_t need) const {
     const size_t base = (size_t) layer * n_expert_;
+    const bool check_cap = need > 0 && peer_compact_ && has_per_expert(layer);
     int32_t slot = -1;
     best_stamp = ~0ull;
     best_looks = std::numeric_limits<uint16_t>::max();
@@ -208,6 +209,14 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
         const int32_t po = peer_owner_[(size_t) s];
         const uint64_t st = stamp_[base + po];
         if (st == tick_) continue;
+        if (check_cap) {
+            const int rank = (int) (s - (int64_t) layer * homes_.peer);
+            const int card = peer_card_of(layer, rank);
+            const int32_t local = peer_local_of(layer, rank);
+            const auto& pc = peers_[(size_t) card]->cache();
+            const uint64_t cap = (uint64_t) (pc.bytes_of(local + 1) - pc.bytes_of(local));
+            if (cap < need) continue;
+        }
         if (vram_by_use()) {
             const uint16_t lv = looks_[base + po];
             if (slot < 0 || core::policy::yields_before(lv, st, best_looks, best_stamp)) {
@@ -224,15 +233,15 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
 }
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
-    if (homes_.peer == 0 || exact_places(layer) || (peer_compact_ && has_per_expert(layer)) ||
+    if (homes_.peer == 0 || exact_places(layer) ||
         (tiered_ram(layer) ? max_home_place_cap(layer) == 0 : free_places_[(size_t) layer].empty()))
         return false;
+    const uint64_t need = blob_bytes_at(layer, e);
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
-    const int32_t slot = oldest_peer_slot(layer, oldest, best_looks);
+    const int32_t slot = oldest_peer_slot(layer, oldest, best_looks, need);
     if (slot < 0) return false;
     uint64_t on_main = ~0ull;
-    const uint64_t need = blob_bytes_at(layer, e);
     const int32_t main_slot = oldest_slot(layer, /*homes_too=*/true, on_main, need);
     const bool has_main = main_slot >= 0 && on_main != tick_;
     if (has_main && owner_[(size_t) main_slot] < 0) return false;   // fill a free main slot before evicting a peer home

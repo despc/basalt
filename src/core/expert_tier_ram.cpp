@@ -66,10 +66,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             }
             if (!peers_[c]->open_slots(sizes, err)) return false;
             // scratch slots for the misses the card fetches over its own link, in what its homes leave above its reserve
-            const uint64_t prefill_keep = c < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[c]) : 0;
+            uint64_t prefill_keep = c < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[c]) : 0;
+            if (split_.on() && peer_compact_) prefill_keep = std::min<uint64_t>(prefill_keep, 64ull << 20);
             const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep, room = peers_[c]->room();
             const uint64_t slot = (max_blob + 255) / 256 * 256;
-            const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
+            const bool want_fetch = !split_.on() || peers_.size() <= 1 || peers_[c]->p2p_output();
+            const int n = (want_fetch && room > keep) ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
             std::string se;
             if (n > 0 && !peers_[c]->open_scratch(n, max_blob, se))
                 basalt::log::warn(s_.area.c_str(), "second card GPU %d fetches no misses over its link: %s",

@@ -347,17 +347,48 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
     if (b0 < b1) {
         const uint64_t pol = pair_l2_evict_first_policy();
         if (!preloaded_stage0) pair_issue_half_ef<true>(wsmem[0], pair_tiles, n, 2 * b0, lane, pol);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        __syncwarp();
+#endif
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             MmaAcc ah0, ah1;
             auto do_half = [&](int half) {
                 const bool has_next = (half == 0) || (b + 1 < b1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                // Split LDG.E.128 (before MMA) and STS.128 (after MMA) so Volta overlaps HBM2 weight fetch
+                // with Tensor Core compute instead of stalling on STS.128 before computing the current half.
+                uint4 nxt0 = {}, nxt1 = {};
+                if (has_next) {
+                    const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * (2 * b + half + 1)) * (size_t) n);
+                    if (lane < n) nxt0 = __ldg(src4 + lane);
+                    if (lane + 32 < n) nxt1 = __ldg(src4 + lane + 32);
+                }
+                const uint32_t* cur = wsmem[half];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t* t0 = cur + i * n;
+                    const uint32_t* t1 = t0 + TW;
+                    uint32_t w0[LW::NW], a[4];
+                    load_pair_words<KIND, W>(lw, t0, w0);
+                    pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
+                    const uint4 hv = __ldg(xh_v + 16 * b + 8 * half + 2 * i);
+                    mma16816_acc_v(ah0, a, hv);
+                    load_pair_words<KIND, W>(lw, t1, w0);
+                    pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
+                    mma16816_acc_v(ah1, a, hv);
+                }
+                if (has_next) {
+                    uint4* dst4 = (uint4*) wsmem[half ^ 1];
+                    if (lane < n) dst4[lane] = nxt0;
+                    if (lane + 32 < n) dst4[lane + 32] = nxt1;
+                    __syncwarp();
+                }
+#else
                 if (has_next) pair_issue_half_ef<true>(wsmem[half ^ 1], pair_tiles, n, 2 * b + half + 1, lane, pol);
-#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700)
                 uint2 h[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
-#endif
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
@@ -369,20 +400,13 @@ __device__ __forceinline__ void band_pair_cpasync_narrow(
                     uint32_t w0[LW::NW], a[4];
                     load_pair_words<KIND, W>(lw, t0, w0);
                     pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-                    const uint4 hv = __ldg(xh_v + 16 * b + 8 * half + 2 * i);
-                    mma16816_acc_v(ah0, a, hv);
-                    load_pair_words<KIND, W>(lw, t1, w0);
-                    pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
-                    mma16816_acc_v(ah1, a, hv);
-#else
                     mma16816_acc(ah0, a, h[i].x, h[i].y);
                     load_pair_words<KIND, W>(lw, t1, w0);
                     pair_frag<KIND, W>(lw, w0, mult, mask0, mask1, a);
                     mma16816_acc(ah1, a, h[i].x, h[i].y);
-#endif
                 }
                 __syncwarp();
+#endif
             };
             if constexpr (KIND == 1) {
 #pragma unroll
@@ -889,6 +913,31 @@ __device__ __forceinline__ void exl3_pair_bands_v8_dev_stage(const PairV8DevArgs
         };
         for (int e = e0; e < e1; e += 8) {
             const int nc = min(8, e1 - e);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            // Compact 3-path Volta dispatch (W18 / W16 low / W16 high) fits wholly inside Volta's 128 KiB L1 I-cache
+            // instead of instantiating 14 static rate specializations (~685 KiB SASS) inside one v8_dev kernel.
+            uint32_t mult, mask0, mask1;
+            get_masks(mult, mask0, mask1);
+            if (window == cpu::kStqPairW18Window) {
+#pragma unroll 1
+                for (int sub = 0; sub < nc; sub += 4)
+                    band_pair_cpasync_narrow<2, 256, 18>(tiles, n, mult, mask0, mask1, b0, b1, xm, e + sub,
+                                                         min(4, nc - sub), a.n_in, part[0][warp] + sub,
+                                                         part[1][warp] + sub, wsmem[warp], lane, false);
+            } else if (n <= 42) {
+#pragma unroll 1
+                for (int sub = 0; sub < nc; sub += 4)
+                    band_pair_cpasync_narrow<1, 256, 16>(tiles, n, mult, mask0, mask1, b0, b1, xm, e + sub,
+                                                         min(4, nc - sub), a.n_in, part[0][warp] + sub,
+                                                         part[1][warp] + sub, wsmem[warp], lane, false);
+            } else {
+#pragma unroll 1
+                for (int sub = 0; sub < nc; sub += 4)
+                    band_pair_cpasync_narrow<2, 256, 16>(tiles, n, mult, mask0, mask1, b0, b1, xm, e + sub,
+                                                         min(4, nc - sub), a.n_in, part[0][warp] + sub,
+                                                         part[1][warp] + sub, wsmem[warp], lane, false);
+            }
+#else
             if (window == cpu::kStqPairW18Window) {
                 uint32_t mult, mask0, mask1;
                 get_masks(mult, mask0, mask1);
@@ -902,6 +951,7 @@ __device__ __forceinline__ void exl3_pair_bands_v8_dev_stage(const PairV8DevArgs
                 band_pair_high<256, 16, true>(tiles, n, get_masks, b0, b1, xm, e, nc,
                                               a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, false);
             }
+#endif
             __syncthreads();
             for (int idx = (int) threadIdx.x; idx < 32 * nc; idx += 32 * NWARP) {
                 const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;

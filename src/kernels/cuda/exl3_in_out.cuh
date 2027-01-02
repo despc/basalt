@@ -133,12 +133,13 @@ __device__ __forceinline__ void exl3_out_stage(unsigned bx, unsigned by, unsigne
                                                float* __restrict__ out, size_t vec_off,
                                                const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff,
                                                const Exl3ExpertDesc* __restrict__ descs = nullptr,
-                                               const int32_t* __restrict__ ent_expert_ids = nullptr) {
+                                               const int32_t* __restrict__ ent_expert_ids = nullptr,
+                                               const int32_t* __restrict__ out_rows = nullptr) {
     pdl_wait();
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     exl3_out_item(grp_ptr, ent_dst, dn, out, vec_off, grp_vec_off, n_embd, n_ff, e, g, bx, tx, sm, true, descs,
-                  ent_expert_ids);
+                  ent_expert_ids, out_rows);
 }
 
 __global__ void __launch_bounds__(kHad) exl3_out_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -159,10 +160,11 @@ __global__ void __launch_bounds__(kHad) exl3_out_v8_dev_kernel(const unsigned lo
                                                                const int32_t* __restrict__ ent_expert_ids,
                                                                const Exl3ExpertDesc* __restrict__ descs,
                                                                const float* __restrict__ dn, float* __restrict__ out,
-                                                               int n_embd, int n_ff) {
+                                                               int n_embd, int n_ff,
+                                                               const int32_t* __restrict__ out_rows) {
     __shared__ float sm[kHad];
     exl3_out_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, grp_ptr, grp_start, n_groups, ent_dst, dn, out,
-                   0, nullptr, n_embd, n_ff, descs, ent_expert_ids);
+                   0, nullptr, n_embd, n_ff, descs, ent_expert_ids, out_rows);
 }
 
 }  // namespace

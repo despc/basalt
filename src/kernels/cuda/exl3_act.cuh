@@ -163,7 +163,8 @@ __device__ __forceinline__ void exl3_out_item(const unsigned long long* __restri
                                               const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff, int e, int g,
                                               int b, unsigned tx, float* sm, bool active,
                                               const Exl3ExpertDesc* __restrict__ descs = nullptr,
-                                              const int32_t* __restrict__ ent_expert_ids = nullptr) {
+                                              const int32_t* __restrict__ ent_expert_ids = nullptr,
+                                              const int32_t* __restrict__ out_rows = nullptr) {
     const int half = (int) (tx >> 7), t128 = (int) (tx & 127u), i = b * kHad + t128;
     float* smh = sm + half * 128;
     float v = 0.f;
@@ -185,7 +186,10 @@ __device__ __forceinline__ void exl3_out_item(const unsigned long long* __restri
         }
     }
     v = fwht128(v, smh, t128);
-    if (active) out[(size_t) ent_dst[e] * n_embd + i] = v * __half2float(svh[i]);
+    if (active) {
+        const int dst_row = out_rows ? out_rows[e] : ent_dst[e];
+        out[(size_t) dst_row * n_embd + i] = v * __half2float(svh[i]);
+    }
 }
 
 }  // namespace
